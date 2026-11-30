@@ -952,6 +952,12 @@ class SpecDecodeBaseProposer(EagleProposer):
             assert long_seq_args is not None
             query_lens_d, ori_token_indices_to_sample = long_seq_args
         assert self.runner is not None
+        topk_step = getattr(self.runner, "decode_topk_step", None)
+        if topk_step is not None:
+            starts = common_attn_metadata.query_start_loc_cpu
+            if starts is None:
+                starts = common_attn_metadata.query_start_loc
+            topk_ticket = topk_step.begin_draft(starts, token_indices_to_sample)
         use_staged_mtp_draft_graph = self.use_staged_mtp_draft_graph and target_staged_sfa_graph_key is not None
         if use_staged_mtp_draft_graph:
             if num_tokens > target_staged_sfa_graph_key.request_capacity:
@@ -1239,6 +1245,8 @@ class SpecDecodeBaseProposer(EagleProposer):
             forward_context = get_forward_context()
             if forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
                 self._update_full_graph_params(forward_context, num_input_tokens, multi_steps_attn_metadata)
+        if topk_step is not None:
+            topk_step.capture_draft(topk_ticket, self._get_positions(num_tokens), self.input_ids[:num_tokens])
         return draft_token_ids
 
     def _run_merged_draft(
