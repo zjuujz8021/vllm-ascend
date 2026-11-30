@@ -535,6 +535,8 @@ def test_graph_pre_cp_publication_and_shared_consumer(monkeypatch, layout, c8, t
         impl._q_proj_and_k_up_proj = lambda q: (q[:, None, :], q[:, None, :])
         impl.rope_single = lambda q, *args: q
         impl.indexer_select_post_process = lambda x, **kw: x[:, :1].int()[:, None, :].expand(-1, 1, 2).clone()
+        raw_topk = []
+        impl.decode_topk_tap = lambda indices: raw_topk.append(indices.clone())
         impl._prepare_decode_sparse_indices = (
             lambda topk, boundary, row_ids, table, selected, counts, targets, *a, **kw: (
                 topk + 100,
@@ -629,6 +631,8 @@ def test_graph_pre_cp_publication_and_shared_consumer(monkeypatch, layout, c8, t
             caches = (*latent, index, scales) if c8 else (*latent, index)
             with pytest.raises(PlanObserved):
                 impl.forward("layer", local_hidden, caches, metadata, True, torch.empty_like(local_hidden))
+            assert len(raw_topk) == 1
+            torch.testing.assert_close(raw_topk[0][:, 0, 0], global_hidden[:, 0].int())
             for cache in latent:
                 torch.testing.assert_close(cache[:tokens].flatten(), global_hidden[:, 0])
             assert index[:tokens].flatten().tolist() == global_hidden[:, 0].tolist()
@@ -654,6 +658,8 @@ def test_graph_pre_cp_publication_and_shared_consumer(monkeypatch, layout, c8, t
         consumer_args = (*args[:3], None, *args[4:])
         consumer = impl._cross_layer_pre_compute(*consumer_args, cp_query_lens=local_ends, cp_key_lens=local_keys)
         assert consumer[2] is producer[2]
+        assert len(raw_topk) == 1  # The shared layer reuses its producer's result.
+        torch.testing.assert_close(raw_topk[0][:, 0, 0], global_hidden[:, 0].int())
         return True
 
     with ThreadPoolExecutor(max_workers=4) as pool:

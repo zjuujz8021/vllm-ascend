@@ -40,6 +40,11 @@ def _strict_bool_env(name: str, default: bool = False) -> bool:
 # begin-env-vars-definition
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Non-secret, opt-in destination; empty disables collection. Positive integer
+    # limits default to 8 requests per run and 256 main forwards per request.
+    "VLLM_ASCEND_DECODE_TOPK_DIR": lambda: os.getenv("VLLM_ASCEND_DECODE_TOPK_DIR", ""),
+    "VLLM_ASCEND_DECODE_TOPK_MAX_REQUESTS": lambda: int(os.getenv("VLLM_ASCEND_DECODE_TOPK_MAX_REQUESTS", "8")),
+    "VLLM_ASCEND_DECODE_TOPK_MAX_STEPS": lambda: int(os.getenv("VLLM_ASCEND_DECODE_TOPK_MAX_STEPS", "256")),
     "PD_SERVING_PERF": lambda: os.getenv("PD_SERVING_PERF", "0").strip().lower(),
     "VLLM_ASCEND_LAYERWISE_PREFILL_P_NODE": lambda: _strict_bool_env(
         "VLLM_ASCEND_LAYERWISE_PREFILL_P_NODE"

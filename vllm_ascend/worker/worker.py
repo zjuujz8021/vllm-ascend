@@ -1407,7 +1407,12 @@ class NPUWorker(WorkerBase):
         graph_released = False
         super_shutdown_ok = False
         try:
-            close_selected_kv_worker(self)
+            recorder = getattr(getattr(self, "model_runner", None), "decode_topk_recorder", None)
+            try:
+                if recorder is not None:
+                    recorder.close()
+            finally:
+                close_selected_kv_worker(self)
         finally:
             try:
                 self.release_sfa_graph_resources()

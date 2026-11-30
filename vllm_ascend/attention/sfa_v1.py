@@ -1,4 +1,5 @@
 import os
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, field, replace
@@ -2182,6 +2183,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.kv_b_proj = kwargs["kv_b_proj"]
         self.o_proj = kwargs["o_proj"]
         self.indexer = kwargs["indexer"]
+        self.decode_topk_tap: Callable[[torch.Tensor], None] | None = None
         self.skip_topk = bool(kwargs.get("skip_topk", False))
         self.topk_indices_buffer = kwargs.get("topk_indices_buffer")
         self.kv_a_proj_with_mqa = kwargs.get("kv_a_proj_with_mqa")
@@ -4028,6 +4030,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
             if self.dsa_cp_decoder:
                 topk_indices = self._cp_global_topk(topk_indices, slot_mapping.shape[0])
+            # The indexer still addresses tokens in the original sequence here.
+            if (tap := getattr(self, "decode_topk_tap", None)) is not None:
+                tap(topk_indices)
             if self.index_cache_enabled:
                 # Publish this batch's raw top-k BEFORE the remap so downstream
                 # skip-layer graph As in the same step read fresh indices from
@@ -5299,6 +5304,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                 )
                 if self.dsa_cp_decoder:
                     topk_indices = self._cp_global_topk(topk_indices, attn_metadata.num_input_tokens)
+                if (tap := getattr(self, "decode_topk_tap", None)) is not None:
+                    tap(topk_indices)
                 if self._layerwise_prefill_p_node and index_lmcache_enabled:
                     record_layerwise_prefill_bank_use(index_layer_name)
                 if self.index_cache_enabled:

@@ -208,6 +208,8 @@ from vllm_ascend.utils import (
     staged_sfa_graph_configuration_reasons,
     staged_sfa_graph_configured,
 )
+from vllm_ascend.worker.decode_topk import DecodeTopKRecorder
+from vllm_ascend.worker.decode_topk_step import DecodeTopKStep
 from vllm_ascend.worker.dsa_shared_pool import reshape_dsa_shared_pool_raw
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 from vllm_ascend.worker.pcp_utils import PCPManager
@@ -2241,6 +2243,9 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         ):
             scheduler_output = deepcopy(scheduler_output)
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        topk_recorder = getattr(self, "decode_topk_recorder", None)
+        if topk_recorder is not None and scheduler_output.finished_req_ids:
+            topk_recorder.finish(scheduler_output.finished_req_ids, scheduler_output.aborted_req_ids)
         cold_perf_active = cold_perf_detailed_enabled()
         if cold_perf_active:
             mark_cold_perf_connector_requests(
@@ -2747,6 +2752,10 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     dp_rank=cold_perf_dp_rank,
                 )
             self._cold_perf_forward_interval = None
+            if topk_recorder is not None:
+                self.decode_topk_step = DecodeTopKStep(
+                    topk_recorder, self, num_scheduled_tokens_np, spec_decode_metadata
+                )
             if self._cold_perf_sample_trace_req_ids:
                 self._cold_perf_last_npu_interval = None
                 hidden_states = self._run_cold_perf_npu_stage(
@@ -2765,6 +2774,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 hidden_states = self._model_forward(
                     num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
                 )
+            if topk_recorder is not None:
+                self.decode_topk_step.capture_main(positions, input_ids)
             if cold_perf_req_ids:
                 cold_perf_forward_end = time.perf_counter()
                 log_cold_perf_event(
@@ -3024,6 +3035,9 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 sampler_output = self._sample(logits, spec_decode_metadata)
         finally:
             self._cold_perf_active_sample_stages = None
+        topk_step = getattr(self, "decode_topk_step", None)
+        if topk_step is not None:
+            topk_step.sampled(sampler_output.sampled_token_ids, self.input_batch.vocab_size)
         if prefill_marks is not None:
             prefill_marks.append(time.perf_counter())
         if sample_trace_req_ids:
@@ -3238,6 +3252,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                             )
                         )
 
+        if topk_step is not None:
+            self.decode_topk_step = None
         if prefill_marks is not None:
             prefill_marks.append(time.perf_counter())
         if self.model_config.enable_return_routed_experts:
@@ -5884,6 +5900,11 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
             if envs_ascend.VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN:
                 self._bind_shared_resident_plans()
+            self.decode_topk_recorder = DecodeTopKRecorder.create(self)
+            if self.decode_topk_recorder is not None:
+                self.decode_topk_recorder.bind_layers(
+                    self.compilation_config.static_forward_context, getattr(self.drafter, "attn_layer_names", ())
+                )
         self.model_memory_usage = m.consumed_memory
         logger.info("Loading model weights took %.4f GB", m.consumed_memory / float(2**30))
 
