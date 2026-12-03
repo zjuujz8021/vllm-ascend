@@ -67,6 +67,36 @@ def test_serving_stateful_graph_replay(monkeypatch, policy, world, rank):
     benchmark.validate(cold_case(2, 65536), trace, world, rank, policy, "npu")
 
 
+@pytest.mark.parametrize("world,rank", [(1, 0), (8, 7)])
+def test_prompt_tail_first_planner_step(policy, world, rank):
+    prompt = 65621
+    source = cold_case(1, prompt - 1)
+    positions, destinations = resident.prompt_tail_layout(
+        prompt, prompt - 1, 1024, source.capacity, 128, world, rank, source["block_table"][0].numpy()
+    )
+    cold_token = rank * 128
+    source["topk"].fill_(-1)
+    source["topk"][:, 0, :3] = torch.tensor([positions[-1], positions[0], cold_token])
+    if world > 1:
+        source["topk"][:, 0, 3] = ((rank + 1) % world) * 128
+    actual = source.clone("npu")
+    state = resident.SortedResidentState(
+        actual["state_tokens"], actual["state_slots"], actual["state_counts"], actual["state_generations"],
+        actual.dummy_base,
+    )
+    resident.seed_prompt_tail(
+        (state,), int(source["request_states"][0]), int(source["request_generations"][0]), positions
+    )
+    serving_run(actual, world, rank, policy)
+    assert actual["topk"][0, 0, 3].item() == -1
+    assert actual["miss_counts"][0, 0].item() == 1
+    assert actual["miss_tokens"][0, 0].item() == cold_token
+    # Attention uses request-local offsets, while the H2D copy uses physical slots.
+    slots = actual["topk"][0, 0, :3].tolist()
+    physical = {int(source["block_table"][0, slot // 128]) * 128 + slot % 128 for slot in slots}
+    assert physical == {destinations[-1], destinations[0], actual["target_slots"][0, 0].item()}
+
+
 @pytest.mark.parametrize("occupancy", [2047, 2048, 2049, 4095, 4096])
 def test_serving_skew_capacity_and_generation(monkeypatch, policy, occupancy):
     monkeypatch.setattr(benchmark, "run", serving_run)

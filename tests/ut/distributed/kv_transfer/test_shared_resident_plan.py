@@ -91,6 +91,32 @@ def methods(path, names, namespace):
     return type("SourceMethods", (), {name: namespace[name] for name in names})
 
 
+@pytest.mark.parametrize("copied", [False, True])
+def test_prompt_tail_published_once_after_connector_copy(copied):
+    state = resident.allocate_sorted_resident_state(2, 2, 2, device=torch.device("cpu"))
+    connector = Mock()
+    connector.prewarm_prompt_tail.return_value = copied
+    ns = dict(vars(resident), get_kv_transfer_group=lambda: connector, log_cold_perf_event=Mock())
+    runner = methods("vllm_ascend/worker/model_runner_v1.py", {"_prewarm_prompt_tail"}, ns)()
+    runner.dsa_decoder_dcp, runner.dcp_size, runner.dcp_rank = True, 2, 1
+    runner._prompt_tail_states = (state,)
+    runner._prompt_tail_attempted = set()
+    runner._prompt_tail_window, runner._prompt_tail_capacity = 8, 4096
+    runner._resident_state_indices = NS(np=np.array([1, 0]))
+    runner._resident_state_generations = NS(np=np.array([23, 25]))
+    runner.query_start_loc = NS(np=np.array([0, 1, 2]))
+    runner._dsa_dcp_boundaries = NS(np=np.array([256, 0]))
+    table = NS(block_size=128, block_table=NS(np=np.array([[8], [21]])))
+    runner.input_batch = NS(num_reqs=2, req_ids=("compact", "dense"), block_table=[table],
+                            num_prompt_tokens=[256, 256], num_computed_tokens_cpu=[255, 255])
+    scheduled = NS(dsa_dcp_compact_req_ids={"compact"})
+    for _ in range(2):
+        runner._prewarm_prompt_tail(scheduled, None, None)
+    connector.prewarm_prompt_tail.assert_called_once_with("compact", tuple(range(248, 255)), tuple(range(1024, 1031)))
+    assert state.counts[1, :, 0].sum().item() == (7 if copied else 0)
+    assert state.generations[:, 0].tolist()[:2] == [-1, 23 if copied else -1]
+
+
 @pytest.fixture
 def api():
     ns = dict(vars(resident), np=np, HAS_TRITON=False, envs=NS(VLLM_ASCEND_MTP_DRAFT_DEBUG=False))
@@ -511,8 +537,8 @@ def test_runner_retains_plan_storage_with_gc_disabled(api):
             gc.enable()
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_preemption_with_recycled_block_ids_changes_shared_generation(enabled):
+@pytest.mark.parametrize("shared,prewarm", [(False, False), (True, False), (False, True)])
+def test_preemption_with_recycled_block_ids_changes_shared_generation(shared, prewarm):
     tree = ast.parse((ROOT / "vllm_ascend/worker/model_runner_v1.py").read_text(encoding="utf-8"))
     method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_update_states")
     module = ast.parse("from __future__ import annotations\nclass Runner(Base): pass")
@@ -522,15 +548,19 @@ def test_preemption_with_recycled_block_ids_changes_shared_generation(enabled):
     exec(compile(ast.fix_missing_locations(module), "resident_preemption", "exec"), ns)
     runner = ns["Runner"]()
     runner._sfa_full_graph = None
-    runner._shared_resident_groups = [object()] if enabled else []
+    runner._shared_resident_groups = [object()] if shared else []
+    runner._prompt_tail_states = (object(),) if prewarm else ()
+    runner._prompt_tail_attempted = {"r", "finished"}
     runner._resident_state_registry = registry.ResidentRequestStateRegistry(2)
     rows, before = runner._resident_state_registry.bind(["r"], [(2, 1)])
-    runner._update_states(NS(finished_req_ids=set(), preempted_req_ids={"r"}))
+    runner._update_states(NS(finished_req_ids={"finished"}, preempted_req_ids={"r"}))
     # Resume can reallocate exactly the same block numbers, after their old
     # contents were overwritten; request ID + block signature cannot detect it.
     resumed_rows, after = runner._resident_state_registry.bind(["r"], [(2, 1)])
     assert np.array_equal(rows, resumed_rows)
-    assert bool(np.all(after > before)) is enabled
+    assert bool(np.all(after > before)) == (shared or prewarm)
+    if prewarm:
+        assert runner._prompt_tail_attempted == {"r"}
 
 
 def test_shared_operator_schema_preserves_old_api_and_declares_writes():

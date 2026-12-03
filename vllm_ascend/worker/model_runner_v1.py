@@ -150,6 +150,9 @@ from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache im
     RESIDENT_COUNT_CACHELINE_INTS,
     ResidentDcpLayout,
     SharedResidentPlan,
+    SortedResidentState,
+    prompt_tail_layout,
+    seed_prompt_tail,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sparse_cache import (
     MAX_INT16_SCRATCH_CAPACITY,
@@ -884,6 +887,11 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             self.dsa_shrink_latent
             and envs_ascend.VLLM_ASCEND_DSA_RESIDENT_CACHE
         )
+        self._prompt_tail_window = envs_ascend.VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS
+        if self._prompt_tail_window < 0:
+            raise ValueError("VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS must be non-negative")
+        self._prompt_tail_attempted: set[str] = set()
+        self._prompt_tail_states: tuple[SortedResidentState, ...] = ()
         self._resident_state_registry: ResidentRequestStateRegistry | None = None
         self._shared_resident_groups: list[SharedResidentPlan] = []
         self._shared_resident_failed = False
@@ -931,16 +939,62 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         torch.npu.synchronize()
 
     def _update_states(self, scheduler_output: SchedulerOutput) -> None:
+        prewarming = bool(getattr(self, "_prompt_tail_states", ()))
+        if prewarming:
+            self._prompt_tail_attempted.difference_update(scheduler_output.finished_req_ids)
         if self._sfa_full_graph is not None:
             self._sfa_full_graph.release_requests(scheduler_output.finished_req_ids)
         registry = self._resident_state_registry
         if registry is not None:
             registry.release(tuple(scheduler_output.finished_req_ids))
-            if self._shared_resident_groups and scheduler_output.preempted_req_ids:
+            if (self._shared_resident_groups or prewarming) and scheduler_output.preempted_req_ids:
                 # A resumed request can receive the same block IDs with new
                 # contents. The allocation signature alone cannot detect that.
                 registry.invalidate(scheduler_output.preempted_req_ids)
         super()._update_states(scheduler_output)
+
+    def _prewarm_prompt_tail(self, scheduler_output, route, attn_metadata) -> None:
+        """Warm only the first eligible real decode, outside model/graph execution."""
+        requests = self.input_batch.req_ids[:self.input_batch.num_reqs]
+        pending = [
+            (row, req_id) for row, req_id in enumerate(requests)
+            if req_id not in self._prompt_tail_attempted and self._resident_state_indices.np[row] >= 0
+        ]
+        if not pending:
+            return
+        if self.dsa_decoder_dcp:
+            compact = scheduler_output.dsa_dcp_compact_req_ids
+            frontiers = {
+                req_id: int(self._dsa_dcp_boundaries.np[self.query_start_loc.np[row]])
+                for row, req_id in pending if req_id in compact
+            }
+        else:
+            from vllm_ascend.worker.prompt_tail_prewarm import non_dcp_prompt_tail_frontiers
+
+            frontiers = non_dcp_prompt_tail_frontiers(self, scheduler_output, route, attn_metadata)
+        table = self.input_batch.block_table[0]
+        for row, req_id in pending:
+            frontier = min(frontiers.get(req_id, 0), int(self.input_batch.num_computed_tokens_cpu[row]))
+            if frontier <= 0:
+                continue
+            self._prompt_tail_attempted.add(req_id)
+            positions, target_slots = prompt_tail_layout(
+                int(self.input_batch.num_prompt_tokens[row]), frontier, self._prompt_tail_window,
+                self._prompt_tail_capacity, table.block_size, self.dcp_size, self.dcp_rank,
+                table.block_table.np[row],
+            )
+            if not positions:
+                continue
+            if not get_kv_transfer_group().prewarm_prompt_tail(req_id, positions, target_slots):
+                continue
+            seed_prompt_tail(
+                self._prompt_tail_states, int(self._resident_state_indices.np[row]),
+                int(self._resident_state_generations.np[row]), positions,
+            )
+            log_cold_perf_event(
+                "decoder_prompt_tail_prewarm", request_id=req_id, require_active=False,
+                window=self._prompt_tail_window, local_rows=len(positions), dcp_rank=self.dcp_rank,
+            )
 
     def _reject_work_after_preemption_failure(self, *args, **kwargs):
         """Poison queued execution only after a capture/drain failure."""
@@ -2719,6 +2773,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                         request_ids=cold_perf_req_ids,
                         once=True,
                     )
+            if getattr(self, "_prompt_tail_states", ()):
+                self._prewarm_prompt_tail(scheduler_output, staged_sfa_route, attn_metadata)
             if staged_sfa_graph_key is not None and not envs_ascend.VLLM_ASCEND_SFA_FULL_GRAPH:
                 first_layer_name, first_impl = self._staged_sfa_impls[0]
                 first_impl.bootstrap_cross_layer(first_layer_name)
@@ -6120,6 +6176,31 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     disable_dsa_index_lmcache,
                 )
             kv_transfer_group.register_kv_caches(kv_caches_to_register)
+            if (
+                self._prompt_tail_window and self.is_kv_consumer and self.dsa_resident_cache
+                and not self.use_cp and hasattr(kv_transfer_group, "prewarm_prompt_tail")
+            ):
+                layers = get_layers_from_vllm_config(
+                    self.vllm_config, AttentionLayerBase, kv_cache_config.kv_cache_groups[0].layer_names,
+                )
+                states = {}
+                for name, layer in layers.items():
+                    state = getattr(layer.impl, "_sorted_resident_state", None)
+                    if state is not None and name in kv_caches_to_register:
+                        states[id(state)] = state  # Shared-indexer layers share one planner state.
+                self._prompt_tail_states = tuple(states.values())
+                if states:
+                    self._prompt_tail_capacity = min(state.tokens.shape[-1] for state in states.values())
+                    logger.info(
+                        "DSA prompt tail prewarm enabled, window=%d tokens, local capacity=%d",
+                        self._prompt_tail_window, self._prompt_tail_capacity,
+                    )
+            if self._prompt_tail_window and self.is_kv_consumer and not self._prompt_tail_states:
+                logger.warning(
+                    "Prompt tail prewarm requested but inactive on this worker "
+                    "(resident_cache=%s, legacy_cp=%s, connector=%s)",
+                    self.dsa_resident_cache, self.use_cp, type(kv_transfer_group).__name__,
+                )
             skv.initialize_selected_kv(self, kv_cache_config, kv_caches)
         self._maybe_init_dsa_latent_offload()
 

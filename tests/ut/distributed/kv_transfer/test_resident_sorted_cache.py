@@ -1,12 +1,45 @@
+import numpy as np
 import pytest
 import torch
 
 from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
     allocate_sorted_resident_state,
     allocate_sorted_resident_workspace,
+    prompt_tail_layout,
     resident_shard_count,
+    seed_prompt_tail,
     sorted_resident_workspace_prefix,
 )
+
+
+@pytest.mark.parametrize("world", [1, 4, 8])
+def test_prewarm_layout_uses_existing_pages_and_stripe_owner(world):
+    prompt_len, frontier, window, capacity, block = 10003, 9960, 385, 200, 128
+    pages = np.array([93, 7])
+    for rank in range(world):
+        positions, physical = prompt_tail_layout(prompt_len, frontier, window, capacity, block, world, rank, pages)
+        expected = [t for t in range(prompt_len - window, frontier) if t // block % world == rank][-capacity:]
+        assert list(positions) == expected
+        assert list(physical) == [pages[i // block] * block + i % block for i in range(len(expected))]
+    assert prompt_tail_layout(prompt_len, 8000, window, capacity, block, world, 0, pages) == ((), ())
+
+
+def test_prewarm_resident_metadata_records_global_positions_and_local_slots():
+    states = [allocate_sorted_resident_state(2, 2, 2, device=torch.device("cpu"), shard_count=n)
+              for n in (1, 4, 8)]
+    positions = (384, 385, 386, 400, 896)
+    for state in states:
+        state.counts[1, :, 0] = 97  # Row previously belonged to a different request.
+    seed_prompt_tail(states, 1, 21, positions)
+    for state in states:
+        actual = {}
+        for shard, count in enumerate(state.counts[1, :, 0].tolist()):
+            tokens = state.tokens[1, shard, :count].tolist()
+            assert tokens == sorted(t for t in positions if t % state.tokens.shape[1] == shard)
+            actual.update(zip(tokens, state.slots[1, shard, :count].tolist(), strict=True))
+        assert actual == dict(zip(positions, range(len(positions)), strict=True))
+        assert state.generations[1, 0].item() == 21
+        assert state.generations[0, 0].item() == -1
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,7 @@ graph capture. The hot path only invokes custom NPU operators.
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 
+import numpy as np
 import torch
 
 RESIDENT_COUNT_CACHELINE_INTS = 16
@@ -95,6 +96,60 @@ class SortedResidentState:
     counts: torch.Tensor
     generations: torch.Tensor
     dummy_state_base: int
+
+
+def prompt_tail_layout(
+    prompt_len: int, frontier: int, window: int, capacity: int, block_size: int,
+    world_size: int, rank: int, block_ids: np.ndarray,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Choose recoverable, rank-owned suffix rows and map them to the scratch prefix."""
+    start = max(0, prompt_len - window)
+    end = min(prompt_len, frontier)
+    if start >= end:
+        return (), ()
+    # Invert block-cyclic ownership using rank-local indices. Even a window
+    # larger than the prompt only enumerates as many rows as fit in scratch.
+    boundaries = np.array((start, end), dtype=np.int64)
+    cycles, tails = np.divmod(boundaries, block_size * world_size)
+    local_start, local_end = cycles * block_size + np.clip(tails - rank * block_size, 0, block_size)
+    local = np.arange(max(local_start, local_end - capacity), local_end)
+    local_blocks, offsets = np.divmod(local, block_size)
+    tokens = (local_blocks * world_size + rank) * block_size + offsets
+    slot_blocks, slot_offsets = np.divmod(np.arange(len(tokens)), block_size)
+    physical_slots = block_ids[slot_blocks].astype(np.int64) * block_size + slot_offsets
+    return tuple(tokens.tolist()), tuple(physical_slots.tolist())
+
+
+def seed_prompt_tail(
+    states: tuple[SortedResidentState, ...], state_row: int, generation: int, positions: tuple[int, ...],
+) -> None:
+    """Publish sorted membership for already copied KV, before the first planner launch."""
+    tokens = np.asarray(positions, dtype=np.int32)
+    layouts = {}
+    for state in states:
+        shard_count = state.tokens.shape[1]
+        if shard_count not in layouts:
+            # The native planner partitions global positions by token % shards.
+            # A slot stored here is relative to this request's scratch prefix.
+            shards = tokens % shard_count
+            counts = np.bincount(shards, minlength=shard_count).astype(np.int32)
+            shape = (shard_count, int(counts.max()))
+            packed_tokens = np.zeros(shape, dtype=np.int32)
+            packed_slots = np.zeros(shape, dtype=np.int16)
+            for shard, count in enumerate(counts):
+                slots = np.flatnonzero(shards == shard)
+                packed_tokens[shard, :count] = tokens[slots]
+                packed_slots[shard, :count] = slots
+            layouts[shard_count] = tuple(
+                torch.from_numpy(array).to(state.tokens.device, non_blocking=True)
+                for array in (packed_tokens, packed_slots, counts)
+            )
+        new_tokens, new_slots, counts = layouts[shard_count]
+        width = new_tokens.shape[1]
+        state.tokens[state_row, :, :width].copy_(new_tokens)
+        state.slots[state_row, :, :width].copy_(new_slots)
+        state.counts[state_row, :, 0].copy_(counts)
+        state.generations[state_row, 0] = generation
 
 
 @dataclass

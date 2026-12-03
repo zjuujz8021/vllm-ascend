@@ -298,6 +298,8 @@ def native_api():
         n for n in ast.walk(tree)
         if isinstance(n, ast.FunctionDef) and n.name in {"_build_attn_state", "_apply_staged_sfa_route"}
     )
+    prewarm = ast.parse((root / "vllm_ascend/worker/prompt_tail_prewarm.py").read_text())
+    nodes.extend(n for n in prewarm.body if isinstance(n, ast.FunctionDef) and n.name == "non_dcp_prompt_tail_frontiers")
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
     exec(
         compile(ast.fix_missing_locations(ast.Module(body=[future, *nodes], type_ignores=[])), "native_route", "exec"),
@@ -412,6 +414,27 @@ def test_resident_and_managed_decode_share_the_staged_route(native_api):
     decision = native_api["_staged_sfa_local_route"](runner, **kwargs)
     assert decision.action.value == "staged" and decision.reason.value == "eligible"
     assert decision.frontiers == (0, 8192) and not decision.cold_compact_resumes
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_prompt_tail_only_warms_sparse_decoder_rows(native_api, staged):
+    runner, metadata, args = native_case(
+        native_api, [2, 2], [300, 10000], [300, 10000], [301, 10001], np.array([1, 1]), {1},
+    )
+    runner.input_batch.req_ids = metadata.request_ids
+    runner.input_batch.num_reqs = 2
+    runner.seq_lens = NS(np=np.array([302, 10002]))
+    runner._resident_scratch_capacity = 4096
+    native_api["_decode_window_save_window_size"] = lambda: 4096
+    common = builder.__wrapped__(native_api).build(0, metadata)
+    output = NS(kv_connector_metadata=args["kv_connector_metadata"])
+    actions = native_api["StagedSFARouteAction"]
+    route = NS(action=actions.STAGED if staged else actions.SAFE_NATIVE, frontiers=(0, 10000))
+    resolve = native_api["non_dcp_prompt_tail_frontiers"]
+    assert resolve(runner, output, route, {"layer0": common}) == {"r1": 8192}
+    if not staged:
+        common.attn_state = native_api["AscendAttentionState"].ChunkedPrefill
+        assert resolve(runner, output, route, {"layer0": common}) == {}
 
 
 def test_dense_tail_and_sparse_decode_reuse_metadata_without_stale_rows(native_api):

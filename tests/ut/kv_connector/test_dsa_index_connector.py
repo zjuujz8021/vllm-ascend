@@ -690,6 +690,7 @@ def test_ascend_multi_keeps_generic_mooncake_on_latent_group():
 
 def test_ascend_multi_forwards_staged_sfa_capabilities():
     multi = object.__new__(AscendMultiConnector)
+    prewarm = MagicMock(return_value=True)
     multi._connectors = [
         SimpleNamespace(
             supports_staged_sfa_sparse_load=False,
@@ -700,11 +701,14 @@ def test_ascend_multi_forwards_staged_sfa_capabilities():
             uses_layerwise_model_callbacks=True,
             wait_for_layer_load=lambda _layer_name: None,
             _get_connector_metadata=lambda: object(),
+            prewarm_prompt_tail=prewarm,
         ),
     ]
 
     assert multi.uses_layerwise_model_callbacks
     assert multi.supports_staged_sfa_sparse_load
+    assert multi.prewarm_prompt_tail("r", (8012,), (128,))
+    prewarm.assert_called_once_with("r", (8012,), (128,))
 
 
 def test_ascend_multi_rejects_split_staged_sfa_capabilities():
