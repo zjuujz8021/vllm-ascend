@@ -91,30 +91,119 @@ def methods(path, names, namespace):
     return type("SourceMethods", (), {name: namespace[name] for name in names})
 
 
+@pytest.mark.parametrize("dcp,new,old,expected", [
+    (True, 0, 16384, 0), (True, 6000, 0, 6000), (True, 1000000, 0, 30000),
+    (False, 16384, 0, 0), (False, 0, 1000000, 1000000),
+])
+def test_effective_prompt_budget(dcp, new, old, expected):
+    envs = NS(VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS=new, VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS=old)
+    runner = methods("vllm_ascend/worker/model_runner_v1.py", {"_get_prompt_prewarm_tokens"}, {"envs_ascend": envs})()
+    runner.dsa_decoder_dcp, runner.max_model_len = dcp, 30000
+    assert runner._get_prompt_prewarm_tokens() == expected
+
+
 @pytest.mark.parametrize("copied", [False, True])
-def test_prompt_tail_published_once_after_connector_copy(copied):
+def test_fixed_prompt_published_once_after_connector_copy(copied):
     state = resident.allocate_sorted_resident_state(2, 2, 2, device=torch.device("cpu"))
     connector = Mock()
     connector.prewarm_prompt_tail.return_value = copied
     ns = dict(vars(resident), get_kv_transfer_group=lambda: connector, log_cold_perf_event=Mock())
-    runner = methods("vllm_ascend/worker/model_runner_v1.py", {"_prewarm_prompt_tail"}, ns)()
+    runner = methods("vllm_ascend/worker/model_runner_v1.py", {"_prewarm_prompt_kv"}, ns)()
     runner.dsa_decoder_dcp, runner.dcp_size, runner.dcp_rank = True, 2, 1
-    runner._prompt_tail_states = (state,)
-    runner._prompt_tail_attempted = set()
-    runner._prompt_tail_window, runner._prompt_tail_capacity = 8, 4096
+    runner._prompt_prewarm_states = (state,)
+    runner._prompt_prewarm_attempted = {}
+    runner._dsa_dcp_fixed_start_block, runner._dsa_dcp_fixed_blocks = 32, 1
+    runner._prompt_prewarm_tokens = 136
     runner._resident_state_indices = NS(np=np.array([1, 0]))
     runner._resident_state_generations = NS(np=np.array([23, 25]))
     runner.query_start_loc = NS(np=np.array([0, 1, 2]))
     runner._dsa_dcp_boundaries = NS(np=np.array([256, 0]))
-    table = NS(block_size=128, block_table=NS(np=np.array([[8], [21]])))
+    pages = np.tile(np.arange(33), (2, 1))
+    pages[0, :2] = [41, 42]
+    pages[0, 32] = 8
+    table = NS(block_size=128, block_table=NS(np=pages))
     runner.input_batch = NS(num_reqs=2, req_ids=("compact", "dense"), block_table=[table],
                             num_prompt_tokens=[256, 256], num_computed_tokens_cpu=[255, 255])
     scheduled = NS(dsa_dcp_compact_req_ids={"compact"})
     for _ in range(2):
-        runner._prewarm_prompt_tail(scheduled, None, None)
+        runner._prewarm_prompt_kv(scheduled, None, None)
     connector.prewarm_prompt_tail.assert_called_once_with("compact", tuple(range(248, 255)), tuple(range(1024, 1031)))
-    assert state.counts[1, :, 0].sum().item() == (7 if copied else 0)
-    assert state.generations[:, 0].tolist()[:2] == [-1, 23 if copied else -1]
+    assert state.counts.count_nonzero().item() == 0
+    assert state.generations[:, 0].eq(-1).all()
+    # First rank-local source position is 120, fixed slot starts at 4096.
+    expected = [23, 248, 255, 4096 - 120, 0, 0] if copied else [-1] * 6
+    assert state.generations[1, 1:7].tolist() == expected
+    # A resumed allocation has different HBM contents even if its request ID
+    # is unchanged. Address the new fixed pages and only then republish.
+    runner._resident_state_generations.np[0] += 1
+    pages[0, 32] = 77
+    connector.prewarm_prompt_tail.return_value = True
+    runner._prewarm_prompt_kv(scheduled, None, None)
+    connector.prewarm_prompt_tail.assert_called_with("compact", tuple(range(248, 255)), tuple(range(9856, 9863)))
+    assert state.generations[1, 1:7].tolist() == [24, 248, 255, 4096 - 120, 0, 0]
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_fixed_prompt_addresses_match_scatter_across_stripes(world):
+    block, scratch_pages, fixed_pages = 128, 32, 40
+    length, window = 138307, (scratch_pages + 3) * block * world + 57
+    pages = np.random.default_rng(42).permutation(scratch_pages + fixed_pages + 2)
+    state = NS(generations=torch.full((1, 8), -1))
+    union = set()
+    for rank in range(world):
+        positions, destinations, ranges = resident.fixed_prompt_layout(
+            length, length - 1, window, block, world, rank,
+            pages[scratch_pages:scratch_pages + fixed_pages], scratch_pages * block,
+        )
+        assert len(positions) > scratch_pages * block
+        resident.publish_fixed_prompt((state,), 0, 3, ranges)
+        generation, first, end, bias, head_end, head_bias = state.generations[0, 1:7].tolist()
+        assert generation == 3
+        expected = [*range(head_end), *(p for p in range(first, end) if p // block % world == rank)]
+        assert list(positions) == expected
+        local = np.array(positions) // (world * block) * block + np.array(positions) % block
+        logical = local + np.where(np.array(positions) < head_end, head_bias, bias)
+        assert logical.min() == scratch_pages * block
+        assert logical.max() < (scratch_pages + fixed_pages) * block
+        np.testing.assert_array_equal(destinations, pages[logical // block] * block + logical % block)
+        union.update(positions)
+    assert union == set(range(block)) | set(range(length - (window - block), length - 1))
+
+
+@pytest.mark.parametrize("window,length,frontier,expected", [
+    (0, 800, 799, ()), (73, 800, 799, tuple(range(73))),
+    (128, 80, 79, tuple(range(79))), (400, 200, 199, tuple(range(199))),
+    (192, 600, 75, tuple(range(75))), (192, 600, 550, (*range(128), *range(536, 550))),
+])
+def test_fixed_prompt_intersects_ready_frontier_without_overlapping_head(window, length, frontier, expected):
+    selected = []
+    for rank in range(4):
+        positions, targets, ranges = resident.fixed_prompt_layout(
+            length, frontier, window, 128, 4, rank, np.array([19, 12, 31]), 4096,
+        )
+        assert len(targets) == len(positions)
+        assert ranges.head_end == (min(128, window, frontier, length) if rank == 0 else 0)
+        selected.extend(positions)
+    assert tuple(sorted(selected)) == expected
+
+
+def test_only_reserved_pages_change_fixed_tail_generation():
+    ns = dict(cdiv=lambda n, d: (n + d - 1) // d)
+    runner = methods("vllm_ascend/worker/model_runner_v1.py", {"_prepare_resident_request_state"}, ns)()
+    runner._resident_state_registry = registry.ResidentRequestStateRegistry(1)
+    runner._resident_state_indices = NS(np=np.zeros(1, np.int32), gpu=torch.zeros(1), copy_to_gpu=Mock())
+    runner._resident_state_generations = NS(np=np.zeros(1, np.int64), gpu=torch.zeros(1), copy_to_gpu=Mock())
+    runner._resident_scratch_capacity = 4096
+    runner._dsa_dcp_fixed_start_block, runner._dsa_dcp_fixed_blocks = 32, 8
+    pages = np.arange(42).reshape(1, -1)
+    table = NS(num_blocks_per_row=[42], block_size=128, block_table=NS(np=pages))
+    runner.input_batch = NS(block_table=[table], req_ids=["r"])
+    args = dict(num_reqs=1, num_reqs_padded=1, is_dummy=False, remap_frontiers=(65536,))
+    initial = runner._prepare_resident_request_state(**args)[3].item()
+    pages[0, 41] = 250  # Live pages can grow/change independently.
+    assert runner._prepare_resident_request_state(**args)[3].item() == initial
+    pages[0, 39] = 251  # A replaced fixed page requires a new copy.
+    assert runner._prepare_resident_request_state(**args)[3].item() > initial
 
 
 @pytest.fixture
@@ -549,8 +638,8 @@ def test_preemption_with_recycled_block_ids_changes_shared_generation(shared, pr
     runner = ns["Runner"]()
     runner._sfa_full_graph = None
     runner._shared_resident_groups = [object()] if shared else []
-    runner._prompt_tail_states = (object(),) if prewarm else ()
-    runner._prompt_tail_attempted = {"r", "finished"}
+    runner._prompt_prewarm_states = (object(),) if prewarm else ()
+    runner._prompt_prewarm_attempted = {"r": (0, 2), "finished": (1, 2)}
     runner._resident_state_registry = registry.ResidentRequestStateRegistry(2)
     rows, before = runner._resident_state_registry.bind(["r"], [(2, 1)])
     runner._update_states(NS(finished_req_ids={"finished"}, preempted_req_ids={"r"}))
@@ -560,7 +649,7 @@ def test_preemption_with_recycled_block_ids_changes_shared_generation(shared, pr
     assert np.array_equal(rows, resumed_rows)
     assert bool(np.all(after > before)) == (shared or prewarm)
     if prewarm:
-        assert runner._prompt_tail_attempted == {"r"}
+        assert runner._prompt_prewarm_attempted == {"r": (0, 2)}
 
 
 def test_shared_operator_schema_preserves_old_api_and_declares_writes():

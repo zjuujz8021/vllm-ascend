@@ -66,6 +66,7 @@ extern decltype(::vllm_ascend::dsa_resident_sharded_union_impl) dsa_resident_sha
 extern decltype(::vllm_ascend::dsa_resident_sorted_plan_impl) dsa_resident_sorted_plan_impl;
 }
 namespace resident_dcp {
+extern int64_t resident_prompt_record_width();
 extern decltype(::vllm_ascend::dsa_resident_sharded_union_impl) dsa_resident_sharded_union_impl;
 extern decltype(::vllm_ascend::dsa_resident_sorted_plan_impl) dsa_resident_sorted_plan_impl;
 }
@@ -3862,6 +3863,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("configure_dsa_resident_exact_kernels(bool enabled) -> ()",
             &vllm_ascend::configure_dsa_resident_exact_kernels);
 #ifdef VLLM_ASCEND_HAS_DCP_FREE_SLOTS
+    ops.def("dsa_resident_prompt_record_width() -> int",
+            &vllm_ascend::resident_dcp::resident_prompt_record_width);
     ops.def("configure_dsa_resident_dcp_free_slots(bool enabled) -> ()",
             &vllm_ascend::configure_dsa_resident_dcp_free_slots);
 #endif

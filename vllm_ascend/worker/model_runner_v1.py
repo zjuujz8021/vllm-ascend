@@ -68,6 +68,7 @@ from vllm.v1.core.dsa_shared_pool import (
     DSABlockAllocationMode,
     PrefillLayerRef,
     build_prefill_layer_refs,
+    dsa_dcp_reserved_blocks,
     dsa_scratch_blocks_for_topk,
     dsa_shared_block_layout,
     paired_bank_indexer_block_map,
@@ -151,7 +152,9 @@ from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache im
     ResidentDcpLayout,
     SharedResidentPlan,
     SortedResidentState,
+    fixed_prompt_layout,
     prompt_tail_layout,
+    publish_fixed_prompt,
     seed_prompt_tail,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sparse_cache import (
@@ -887,11 +890,10 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             self.dsa_shrink_latent
             and envs_ascend.VLLM_ASCEND_DSA_RESIDENT_CACHE
         )
-        self._prompt_tail_window = envs_ascend.VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS
-        if self._prompt_tail_window < 0:
-            raise ValueError("VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS must be non-negative")
-        self._prompt_tail_attempted: set[str] = set()
-        self._prompt_tail_states: tuple[SortedResidentState, ...] = ()
+        self._prompt_prewarm_tokens = self._get_prompt_prewarm_tokens()
+        self._prompt_prewarm_attempted: dict[str, tuple[int, int]] = {}
+        self._dsa_dcp_fixed_blocks = 0
+        self._prompt_prewarm_states: tuple[SortedResidentState, ...] = ()
         self._resident_state_registry: ResidentRequestStateRegistry | None = None
         self._shared_resident_groups: list[SharedResidentPlan] = []
         self._shared_resident_failed = False
@@ -939,9 +941,10 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         torch.npu.synchronize()
 
     def _update_states(self, scheduler_output: SchedulerOutput) -> None:
-        prewarming = bool(getattr(self, "_prompt_tail_states", ()))
+        prewarming = bool(getattr(self, "_prompt_prewarm_states", ()))
         if prewarming:
-            self._prompt_tail_attempted.difference_update(scheduler_output.finished_req_ids)
+            for req_id in scheduler_output.finished_req_ids:
+                self._prompt_prewarm_attempted.pop(req_id, None)
         if self._sfa_full_graph is not None:
             self._sfa_full_graph.release_requests(scheduler_output.finished_req_ids)
         registry = self._resident_state_registry
@@ -953,48 +956,77 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 registry.invalidate(scheduler_output.preempted_req_ids)
         super()._update_states(scheduler_output)
 
-    def _prewarm_prompt_tail(self, scheduler_output, route, attn_metadata) -> None:
+    def _get_prompt_prewarm_tokens(self) -> int:
+        setting = (
+            "VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS" if self.dsa_decoder_dcp
+            else "VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS"
+        )
+        budget = getattr(envs_ascend, setting)
+        if budget < 0:
+            raise ValueError(f"{setting} must be non-negative")
+        return min(budget, self.max_model_len) if self.dsa_decoder_dcp else budget
+
+    def _prewarm_prompt_kv(self, scheduler_output, route, attn_metadata) -> None:
         """Warm only the first eligible real decode, outside model/graph execution."""
         requests = self.input_batch.req_ids[:self.input_batch.num_reqs]
-        pending = [
-            (row, req_id) for row, req_id in enumerate(requests)
-            if req_id not in self._prompt_tail_attempted and self._resident_state_indices.np[row] >= 0
-        ]
+        pending = []
+        for row, req_id in enumerate(requests):
+            state_row = int(self._resident_state_indices.np[row])
+            if state_row < 0:
+                continue
+            binding = (state_row, int(self._resident_state_generations.np[row]))
+            previous = self._prompt_prewarm_attempted.get(req_id)
+            if previous is None or (self.dsa_decoder_dcp and previous != binding):
+                pending.append((row, req_id, binding))
         if not pending:
             return
         if self.dsa_decoder_dcp:
             compact = scheduler_output.dsa_dcp_compact_req_ids
             frontiers = {
                 req_id: int(self._dsa_dcp_boundaries.np[self.query_start_loc.np[row]])
-                for row, req_id in pending if req_id in compact
+                for row, req_id, _ in pending if req_id in compact
             }
         else:
             from vllm_ascend.worker.prompt_tail_prewarm import non_dcp_prompt_tail_frontiers
 
             frontiers = non_dcp_prompt_tail_frontiers(self, scheduler_output, route, attn_metadata)
         table = self.input_batch.block_table[0]
-        for row, req_id in pending:
+        for row, req_id, binding in pending:
             frontier = min(frontiers.get(req_id, 0), int(self.input_batch.num_computed_tokens_cpu[row]))
             if frontier <= 0:
                 continue
-            self._prompt_tail_attempted.add(req_id)
-            positions, target_slots = prompt_tail_layout(
-                int(self.input_batch.num_prompt_tokens[row]), frontier, self._prompt_tail_window,
-                self._prompt_tail_capacity, table.block_size, self.dcp_size, self.dcp_rank,
-                table.block_table.np[row],
-            )
+            self._prompt_prewarm_attempted[req_id] = binding
+            prompt_len = int(self.input_batch.num_prompt_tokens[row])
+            ranges = None
+            if self.dsa_decoder_dcp:
+                first = self._dsa_dcp_fixed_start_block
+                positions, target_slots, ranges = fixed_prompt_layout(
+                    prompt_len, frontier, self._prompt_prewarm_tokens, table.block_size, self.dcp_size, self.dcp_rank,
+                    table.block_table.np[row, first:first + self._dsa_dcp_fixed_blocks], first * table.block_size,
+                )
+            else:
+                positions, target_slots = prompt_tail_layout(
+                    prompt_len, frontier, self._prompt_prewarm_tokens, self._prompt_prewarm_capacity,
+                    table.block_size, self.dcp_size, self.dcp_rank, table.block_table.np[row],
+                )
             if not positions:
                 continue
             if not get_kv_transfer_group().prewarm_prompt_tail(req_id, positions, target_slots):
                 continue
-            seed_prompt_tail(
-                self._prompt_tail_states, int(self._resident_state_indices.np[row]),
-                int(self._resident_state_generations.np[row]), positions,
-            )
-            log_cold_perf_event(
-                "decoder_prompt_tail_prewarm", request_id=req_id, require_active=False,
-                window=self._prompt_tail_window, local_rows=len(positions), dcp_rank=self.dcp_rank,
-            )
+            if ranges is not None:
+                publish_fixed_prompt(self._prompt_prewarm_states, *binding, ranges)
+                log_cold_perf_event(
+                    "decoder_fixed_prompt_prewarm", request_id=req_id, require_active=False,
+                    budget=self._prompt_prewarm_tokens, head_rows=ranges.head_end,
+                    tail_rows=len(positions) - ranges.head_end,
+                    dcp_rank=self.dcp_rank,
+                )
+            else:
+                seed_prompt_tail(self._prompt_prewarm_states, *binding, positions)
+                log_cold_perf_event(
+                    "decoder_prompt_tail_prewarm", request_id=req_id, require_active=False,
+                    window=self._prompt_prewarm_tokens, local_rows=len(positions), dcp_rank=self.dcp_rank,
+                )
 
     def _reject_work_after_preemption_failure(self, *args, **kwargs):
         """Poison queued execution only after a capture/drain failure."""
@@ -1114,6 +1146,9 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 self._resident_scratch_capacity,
                 block_table.block_size,
             )
+            resident_blocks = scratch_blocks
+            if self._dsa_dcp_fixed_blocks:
+                resident_blocks = self._dsa_dcp_fixed_start_block + self._dsa_dcp_fixed_blocks
             eligible_rows = []
             eligible_request_ids = []
             inactive_request_ids = []
@@ -1129,13 +1164,13 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     # allocator has already materialized the full prefix.
                     inactive_request_ids.append(request_ids[row])
                     continue
-                if block_table.num_blocks_per_row[row] < scratch_blocks:
+                if block_table.num_blocks_per_row[row] < resident_blocks:
                     if remap_frontier is not None:
                         raise RuntimeError(
                             "resident sparse cache received a nonzero remap "
                             "frontier without a complete scratch prefix for "
                             f"request row {row}: frontier="
-                            f"{remap_frontier}, needs {scratch_blocks} "
+                            f"{remap_frontier}, needs {resident_blocks} "
                             "blocks, has "
                             f"{block_table.num_blocks_per_row[row]}"
                         )
@@ -1143,16 +1178,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     continue
                 eligible_rows.append(row)
                 eligible_request_ids.append(request_ids[row])
-                signatures.append(
-                    tuple(
-                        map(
-                            int,
-                            block_table.block_table.np[
-                                row, :scratch_blocks
-                            ],
-                        )
-                    )
-                )
+                # Snapshot page IDs without creating a Python integer per page.
+                signatures.append(block_table.block_table.np[row, :resident_blocks].tobytes())
             if resident_compatible and inactive_request_ids:
                 # If a preempted/restarted request used to own a resident row,
                 # make a later zero-to-nonzero boundary transition cold even
@@ -1588,7 +1615,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             tables = self.input_batch.block_table
             origins = self._dsa_dcp_live_origins
             for row, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
-                origins[row] = self._dsa_dcp_scratch_origin if req_id in compact_requests else 0
+                origins[row] = self._dsa_dcp_compact_live_origin if req_id in compact_requests else 0
             tables[0].compute_slot_mapping(req_indices, positions_np, origins)
             tables[1].compute_slot_mapping(req_indices, positions_np)
             tables.commit_slot_mapping(total_num_scheduled_tokens)
@@ -2773,8 +2800,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                         request_ids=cold_perf_req_ids,
                         once=True,
                     )
-            if getattr(self, "_prompt_tail_states", ()):
-                self._prewarm_prompt_tail(scheduler_output, staged_sfa_route, attn_metadata)
+            if getattr(self, "_prompt_prewarm_states", ()):
+                self._prewarm_prompt_kv(scheduler_output, staged_sfa_route, attn_metadata)
             if staged_sfa_graph_key is not None and not envs_ascend.VLLM_ASCEND_SFA_FULL_GRAPH:
                 first_layer_name, first_impl = self._staged_sfa_impls[0]
                 first_impl.bootstrap_cross_layer(first_layer_name)
@@ -6177,7 +6204,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 )
             kv_transfer_group.register_kv_caches(kv_caches_to_register)
             if (
-                self._prompt_tail_window and self.is_kv_consumer and self.dsa_resident_cache
+                self._prompt_prewarm_tokens and self.is_kv_consumer and self.dsa_resident_cache
                 and not self.use_cp and hasattr(kv_transfer_group, "prewarm_prompt_tail")
             ):
                 layers = get_layers_from_vllm_config(
@@ -6188,16 +6215,24 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     state = getattr(layer.impl, "_sorted_resident_state", None)
                     if state is not None and name in kv_caches_to_register:
                         states[id(state)] = state  # Shared-indexer layers share one planner state.
-                self._prompt_tail_states = tuple(states.values())
+                self._prompt_prewarm_states = tuple(states.values())
                 if states:
-                    self._prompt_tail_capacity = min(state.tokens.shape[-1] for state in states.values())
-                    logger.info(
-                        "DSA prompt tail prewarm enabled, window=%d tokens, local capacity=%d",
-                        self._prompt_tail_window, self._prompt_tail_capacity,
-                    )
-            if self._prompt_tail_window and self.is_kv_consumer and not self._prompt_tail_states:
+                    if self.dsa_decoder_dcp:
+                        logger.info(
+                            "DSA fixed resident prompt enabled, budget=%d global tokens, local capacity=%d, "
+                            "head budget=%d",
+                            self._prompt_prewarm_tokens, self._prompt_prewarm_capacity,
+                            min(self._prompt_prewarm_tokens, self.block_size),
+                        )
+                    else:
+                        self._prompt_prewarm_capacity = min(state.tokens.shape[-1] for state in states.values())
+                        logger.info(
+                            "DSA prompt tail prewarm enabled, window=%d tokens, local capacity=%d",
+                            self._prompt_prewarm_tokens, self._prompt_prewarm_capacity,
+                        )
+            if self._prompt_prewarm_tokens and self.is_kv_consumer and not self._prompt_prewarm_states:
                 logger.warning(
-                    "Prompt tail prewarm requested but inactive on this worker "
+                    "Prompt prewarm requested but inactive on this worker "
                     "(resident_cache=%s, legacy_cp=%s, connector=%s)",
                     self.dsa_resident_cache, self.use_cp, type(kv_transfer_group).__name__,
                 )
@@ -6948,9 +6983,20 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                         block_sizes[i],
                         kv_cache_config.dsa_num_speculative_tokens + 1,
                     )
-                    scratch_blocks = cdiv(scratch, blocks_per_bundle) * blocks_per_bundle
-                    max_num_blocks_per_req += scratch_blocks
-                    self._dsa_dcp_scratch_origin = scratch_blocks * block_sizes[i]
+                    # Engine auto-fit may have reduced the budget since this
+                    # worker initially reported its cache spec.
+                    self._prompt_prewarm_tokens = (
+                        kv_cache_group.kv_cache_spec.dsa_compact_startup_resident_prompt_tokens
+                    )
+                    scratch_blocks, fixed_blocks = dsa_dcp_reserved_blocks(
+                        scratch, block_sizes[i], dsa_dcp_size, blocks_per_bundle,
+                        self._prompt_prewarm_tokens,
+                    )
+                    self._dsa_dcp_fixed_start_block = scratch_blocks
+                    self._dsa_dcp_fixed_blocks = fixed_blocks
+                    self._prompt_prewarm_capacity = fixed_blocks * block_sizes[i]
+                    max_num_blocks_per_req += scratch_blocks + fixed_blocks
+                    self._dsa_dcp_compact_live_origin = (scratch_blocks + fixed_blocks) * block_sizes[i]
                     self._dsa_dcp_origins = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
                     self._dsa_dcp_live_origins = self._dsa_dcp_origins.np
                     self._dsa_dcp_seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
@@ -7226,6 +7272,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                             cache_dtype_str=self.vllm_config.cache_config.cache_dtype,
                             cache_sparse_c8=False,
                             dsa_dcp_size=dcp,
+                            dsa_compact_startup_resident_prompt_tokens=self._prompt_prewarm_tokens if dcp else 0,
                         )
                     elif self.dsa_free_paged:
                         # DSA offload (M-B): paged cache holds ONLY the indexer key;

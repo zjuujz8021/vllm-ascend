@@ -299,7 +299,7 @@ def test_dcp_slot_mapping_keeps_indexer_replicated_and_shifts_only_compact_rows(
     runner = NS(
         layerwise_prefill_p_node=False, dsa_decoder_dcp=True,
         input_batch=NS(block_table=tables, req_ids=["compact", "dense"]),
-        _dsa_dcp_scratch_origin=4096,
+        _dsa_dcp_compact_live_origin=4096,
         _dsa_dcp_live_origins=np.zeros(2, dtype=np.int32),
     )
     inputs = dict(self=runner, num_reqs=2, req_indices=np.array([1, 1, 0, 0]),

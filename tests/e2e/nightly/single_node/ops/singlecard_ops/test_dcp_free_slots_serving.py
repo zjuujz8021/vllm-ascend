@@ -137,6 +137,176 @@ def test_serving_live_tokens_and_foreign_owner_filter(policy):
     assert actual["miss_tokens"][0, 0].item() == 0
 
 
+def _assert_fixed_attention_parity(source, fixed, positions, destinations, live, world, rank, policy):
+    block = 128
+    device = fixed["topk"].device
+    baseline = source.clone("cpu")
+    fixed_start = source.capacity // block
+    live_start = source.tensors[20].item() // block
+    table = source["block_table"]
+    baseline.tensors[19] = torch.cat((table[:, :fixed_start], table[:, live_start:]), dim=1)
+    baseline.tensors[20].fill_(source.capacity)
+    baseline = baseline.clone(device)
+    serving_run(baseline, world, rank, policy)
+
+    queries = source.mtp
+    q = torch.zeros((queries, 64, 512), dtype=torch.bfloat16, device=device)
+    rope = q.new_zeros((queries, 64, 64))
+    q[..., 0] = 2
+    rope[..., 0] = 1
+    q_lens = torch.tensor([queries], dtype=torch.int32, device=device)
+    local_live = live // (world * block) * block + live % block
+    live_page = table[0, live_start + local_live // block].item()
+    live_slots = [live_page * block + t % block for t in (live - 1, live)]
+    scale = 576**-0.5
+
+    def kv_values(tokens):
+        # Distinct, exactly BF16-representable token fingerprints for both planes.
+        return ((tokens % 257).float() - 128) / 16, ((tokens * 3 % 127).float() - 63) / 32
+
+    def attend(case, fixed_tokens, fixed_slots):
+        misses = case["miss_counts"][0, 0].item()
+        tokens = [*fixed_tokens, *case["miss_tokens"][0, :misses].tolist(), live - 1, live]
+        slots = [*fixed_slots, *case["target_slots"][0, :misses].tolist(), *live_slots]
+        slots = torch.tensor(slots, device=device, dtype=torch.long)
+        planes = []
+        for width, values in zip((512, 64), kv_values(torch.tensor(tokens)), strict=True):
+            plane = q.new_zeros((int(table.max()) + 1, block, 1, width))
+            rows = values.to(q).unsqueeze(1).expand(-1, width).contiguous()
+            plane.view(-1, width).index_copy_(0, slots, rows)
+            planes.append(plane)
+        kv_lens = case.tensors[20] + local_live + 1
+        result = torch.ops._C_ascend.npu_sparse_flash_attention_dcp(
+            q, rope, *planes, case["topk"], case.tensors[21], case["block_table"], q_lens, kv_lens, scale
+        )
+        return tuple(t.cpu() for t in result)
+
+    expected_layout = attend(baseline, (), ())
+    observed_layout = attend(fixed, positions, destinations)
+    for actual, expected in zip(observed_layout, expected_layout, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+    # Independent of either page layout: compute attention directly on the
+    # selected global token IDs owned by this rank.
+    for row, raw in enumerate(source["topk"][:, 0]):
+        values, pe = kv_values(raw[(raw >= 0) & (raw // block % world == rank)])
+        logits = (2 * values + pe) * scale
+        maximum = logits.max()
+        weights = (logits - maximum).exp()
+        references = (weights @ values / weights.sum(), maximum, weights.sum())
+        for output, ref in zip(observed_layout, references, strict=True):
+            torch.testing.assert_close(output[row], ref.to(output.dtype).expand_as(output[row]), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("world,rank,queries", [(2, 1, 1), (4, 0, 2), (4, 2, 2), (8, 7, 2)])
+def test_fixed_prompt_regions_graph_replay(policy, world, rank, queries):
+    source = make_case(1, mtp=queries, scenario="cold")
+    block = 128
+    # A partial first page and a second owned page, separated by foreign pages.
+    page = (64 * world + rank) * block
+    first = page + 73
+    second = page + world * block
+    head = 5
+    cold = (world + rank) * block + 16
+    live = second + 91
+    first_slot = source.capacity
+    # Nonadjacent fixed bundles, followed by live columns in local positions.
+    fixed_pages = torch.tensor([[60, 61, 42, 43]], dtype=torch.int32)
+    local_page = second // (world * block)
+    live_pages = torch.zeros((1, local_page + 1), dtype=torch.int32)
+    live_pages[0, -2:] = torch.tensor([70, 71], dtype=torch.int32)
+    source.tensors[19] = torch.cat((source["block_table"], fixed_pages, live_pages), dim=1)
+    positions, destinations, ranges = resident.fixed_prompt_layout(
+        live, live, block + live - first, block, world, rank, fixed_pages[0].numpy(), first_slot
+    )
+    source["boundary"].fill_(live)
+    source["topk"].fill_(-1)
+    source["topk"][:, 0, :7] = torch.tensor([cold, head, first, page + block, second, live - 1, live])
+    if queries == 2:
+        source["boundary"][1] = live - 1  # Same token is fixed for Q0, live for Q1.
+    source["state_generations"][0, 0] = -1
+    live_origin = first_slot + fixed_pages.shape[1] * block
+    live_slot = live_origin + local_page * block
+    source.tensors.extend(
+        [
+            torch.tensor([live_origin], dtype=torch.int32),
+            torch.zeros((queries, 16), dtype=torch.int32),
+        ]
+    )
+    actual = source.clone("npu")
+    initial = source.clone("npu")
+    state = resident.SortedResidentState(
+        actual["state_tokens"],
+        actual["state_slots"],
+        actual["state_counts"],
+        actual["state_generations"],
+        actual.dummy_base,
+    )
+    serving_run(actual, world, rank, policy)
+    torch.npu.synchronize()
+    actual.reset_from(initial)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        serving_run(actual, world, rank, policy)
+    try:
+        actual.reset_from(initial)
+        resident.publish_fixed_prompt((state,), 0, 7, ranges)
+        graph.replay()
+        assert actual["miss_counts"][0, 0].item() == 1
+        assert actual["miss_tokens"][0, 0].item() == cold
+        assert actual["state_counts"][0, :, 0].sum().item() == 1
+        head_slots = [first_slot + head] if rank == 0 else []
+        tail_slot = first_slot + (block if rank == 0 else 0)
+        fixed_second = tail_slot + block - 73
+        for q in range(queries):
+            last = fixed_second + 90 if q == 0 else live_slot + 90
+            expected = [0, *head_slots, tail_slot, fixed_second, last, live_slot + 91]
+            assert actual.tensors[21][q, 0].item() == len(expected)
+            *remapped, padding = actual["topk"][q, 0, : len(expected) + 1].tolist()
+            assert remapped == expected and padding == -1
+            live_offsets = [90, 91] if q == 1 else [91]
+            for slot, offset in zip(remapped[-len(live_offsets):], live_offsets, strict=True):
+                page_id = source["block_table"][0, slot // block].item()
+                assert (page_id, slot % block) == (71, offset)
+        fixed_tokens = ([head] if rank == 0 else []) + [first, second, live - 1]
+        fixed_slots = actual["topk"][0, 0, 1 : 1 + len(fixed_tokens)].tolist()
+        destination_by_token = dict(zip(positions, destinations, strict=True))
+        for token, slot in zip(fixed_tokens, fixed_slots, strict=True):
+            physical = source["block_table"][0, slot // block].item() * block + slot % block
+            assert physical == destination_by_token[token]
+        _assert_fixed_attention_parity(source, actual, positions, destinations, live, world, rank, policy)
+
+        # Fill every dynamic slot, then force replacement while selecting the
+        # same fixed suffix. Only the new dynamic token should require H2D.
+        local = torch.arange(source.capacity, dtype=torch.int32) + block
+        fill = (local // block * world + rank) * block + local % block
+        actual["topk"].copy_(fill.reshape_as(source["topk"]))
+        graph.replay()
+        assert actual["state_counts"][0, :, 0].sum().item() == source.capacity
+        replacement = ((source.capacity // block + 1) * world + rank) * block
+        actual["topk"].copy_(initial["topk"])
+        actual["topk"][:, 0, 0] = replacement
+        graph.replay()
+        assert actual["miss_counts"][0, 0].item() == 1
+        assert actual["miss_tokens"][0, 0].item() == replacement
+        assert actual["topk"][0, 0, 1 : 1 + len(fixed_tokens)].tolist() == fixed_slots
+
+        # Reusing the row for the next request invalidates its fixed suffix.
+        actual["topk"].copy_(initial["topk"])
+        actual["request_generations"].add_(1)
+        if queries == 2:
+            actual["row_requests"][1] = -1
+        graph.replay()
+        expected_misses = {cold, *fixed_tokens}
+        assert actual["miss_counts"][0, 0].item() == len(expected_misses)
+        assert set(actual["miss_tokens"][0, : len(expected_misses)].tolist()) == expected_misses
+        if queries == 2:
+            assert actual.tensors[21][1, 0].item() == 0
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+
+
 def test_serving_single_query_row(policy):
     snapshot = make_case(1, mtp=1, scenario="cold")
     snapshot["boundary"].fill_(65536)

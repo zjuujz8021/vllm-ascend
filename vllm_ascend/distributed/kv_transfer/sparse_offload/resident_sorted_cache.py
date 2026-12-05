@@ -11,6 +11,7 @@ graph capture. The hot path only invokes custom NPU operators.
 
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -98,26 +99,78 @@ class SortedResidentState:
     dummy_state_base: int
 
 
+def _rank_positions(start: int, end: int, block: int, world: int, rank: int, capacity: int) -> np.ndarray:
+    """Enumerate only this rank's recoverable rows in a block-cyclic global interval."""
+    if start >= end:
+        return np.empty(0, dtype=np.int64)
+    cycles, tails = np.divmod(np.array([start, end], dtype=np.int64), block * world)
+    local_start, local_end = cycles * block + np.clip(tails - rank * block, 0, block)
+    local = np.arange(max(local_start, local_end - capacity), local_end)
+    blocks, offsets = np.divmod(local, block)
+    return (blocks * world + rank) * block + offsets
+
+
+def _packed_destinations(count: int, block_size: int, block_ids: np.ndarray) -> tuple[int, ...]:
+    pages, offsets = np.divmod(np.arange(count), block_size)
+    return tuple((block_ids[pages].astype(np.int64) * block_size + offsets).tolist())
+
+
 def prompt_tail_layout(
     prompt_len: int, frontier: int, window: int, capacity: int, block_size: int,
     world_size: int, rank: int, block_ids: np.ndarray,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """Choose recoverable, rank-owned suffix rows and map them to the scratch prefix."""
-    start = max(0, prompt_len - window)
-    end = min(prompt_len, frontier)
-    if start >= end:
-        return (), ()
-    # Invert block-cyclic ownership using rank-local indices. Even a window
-    # larger than the prompt only enumerates as many rows as fit in scratch.
-    boundaries = np.array((start, end), dtype=np.int64)
-    cycles, tails = np.divmod(boundaries, block_size * world_size)
-    local_start, local_end = cycles * block_size + np.clip(tails - rank * block_size, 0, block_size)
-    local = np.arange(max(local_start, local_end - capacity), local_end)
-    local_blocks, offsets = np.divmod(local, block_size)
-    tokens = (local_blocks * world_size + rank) * block_size + offsets
-    slot_blocks, slot_offsets = np.divmod(np.arange(len(tokens)), block_size)
-    physical_slots = block_ids[slot_blocks].astype(np.int64) * block_size + slot_offsets
-    return tuple(tokens.tolist()), tuple(physical_slots.tolist())
+    """Map recoverable, rank-owned suffix rows to the supplied destination pages."""
+    positions = _rank_positions(
+        max(0, prompt_len - window), min(prompt_len, frontier), block_size, world_size, rank, capacity,
+    )
+    return tuple(positions.tolist()), _packed_destinations(len(positions), block_size, block_ids)
+
+
+class FixedPromptRanges(NamedTuple):
+    """Global interval bounds and rank-local slot offsets in native descriptor order."""
+
+    tail_start: int
+    tail_end: int
+    tail_bias: int
+    head_end: int
+    head_bias: int
+
+
+def fixed_prompt_layout(
+    prompt_len: int, frontier: int, window: int, block_size: int, world_size: int, rank: int,
+    block_ids: np.ndarray, first_slot: int,
+) -> tuple[tuple[int, ...], tuple[int, ...], FixedPromptRanges]:
+    """Pack this rank's first prompt block and suffix in the fixed pages."""
+    available_end = min(prompt_len, frontier)
+    head_budget = min(window, block_size)
+    head_end = min(available_end, head_budget) if rank == 0 else 0
+    tail_budget = window - head_budget
+    tail_start = max(head_budget, prompt_len - tail_budget)
+    tail = _rank_positions(tail_start, available_end, block_size, world_size, rank, tail_budget)
+    positions = (*range(head_end), *tail.tolist())
+    # The planner sees absolute token positions. After DCP ownership filtering
+    # its rank-local token index plus the appropriate bias is a logical HBM slot.
+    tail_first = tail_end = tail_bias = 0
+    if tail.size:
+        tail_first, tail_end = int(tail[0]), int(tail[-1]) + 1
+        local_first = tail_first // (block_size * world_size) * block_size + tail_first % block_size
+        tail_bias = first_slot + head_end - local_first
+    ranges = FixedPromptRanges(tail_first, tail_end, tail_bias, head_end, first_slot if head_end else 0)
+    return positions, _packed_destinations(len(positions), block_size, block_ids), ranges
+
+
+def publish_fixed_prompt(
+    states: tuple[SortedResidentState, ...], state_row: int, generation: int,
+    ranges: FixedPromptRanges,
+) -> None:
+    """Publish copied head/tail intervals to the DCP planner on this stream."""
+    # Lanes 1:7 are consumed by the DCP planner. Lane 0 belongs to the
+    # independently evictable scratch map, which may still be cold.
+    descriptor = torch.tensor(
+        (generation, *ranges), dtype=torch.int64, device=states[0].generations.device,
+    )
+    for state in states:
+        state.generations[state_row, 1:7].copy_(descriptor)
 
 
 def seed_prompt_tail(

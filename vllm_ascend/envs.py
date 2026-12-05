@@ -207,10 +207,17 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_DSA_DCP_FREE_SLOT_FIRST": lambda: bool(
         int(os.getenv("VLLM_ASCEND_DSA_DCP_FREE_SLOT_FIRST", "0"))
     ),
-    # Global prompt positions to prewarm in existing D-side compact scratch.
+    # Non-DCP prompt suffix prewarming in existing D-side compact scratch.
     # Non-negative token count (default 0, disabled). Later misses may replace these rows.
     "VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS": lambda: int(
         os.getenv("VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS", "0")
+    ),
+    # Total global prompt tokens per compact DCP request to retain in fixed
+    # Group-0 HBM pages. Keep the first page first, then use the rest for the
+    # prompt suffix. Non-negative, 0 (default) disables. Non-sensitive;
+    # set on D workers before startup so admission and graph replay agree.
+    "VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS": lambda: int(
+        os.getenv("VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS", "0")
     ),
     # Value shards assigned to each MTP row by the sorted resident planner.
     # The request-wide shard count is MTP * shards_per_row. The value must be

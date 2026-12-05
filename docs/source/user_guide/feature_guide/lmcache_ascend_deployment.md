@@ -140,3 +140,47 @@ For an A/B comparison on this integration branch, retain
 compilation, and the same `VLLM_ASCEND_SFA_ASYNC_MTP_PREP` setting in both runs.
 Change only `VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN` between `0` and `1`, then
 restart every D worker. The shared-plan flag does not itself enable full graphs.
+
+### Fixed prompt KV on DCP decode workers
+
+Set the same global token budget per request on all D workers before startup.
+The default is zero. With automatic context-length fitting, the allocator and
+worker cap the budget at the final context length supported by available HBM.
+Use the matching vLLM allocator, LMCache adapter and
+rebuilt vLLM-Ascend native ops with a connector providing `prewarm_prompt_tail`.
+Enabling a positive budget with an older native planner produces a rebuild
+error during worker startup.
+
+```bash
+export VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS=16384
+```
+
+For a prompt of length `P`, budget `W` and page size `B`, the fixed region
+holds up to `H = min(P, B, W)` tokens from the start of the prompt. The
+remaining budget covers positions `[max(H, P - (W - H)), P)`. At the first
+eligible compact decode, each DCP rank copies the recoverable Group-0 rows it
+owns to dedicated HBM pages. With 128-token pages and a long prompt, the example
+retains up to 128 head tokens and 16,256 tail tokens across the replica.
+The two ranges stay anchored to the original prompt as new tokens arrive.
+
+The DCP planner maps a selected position in either ready range directly to
+an attention slot. Other historical positions use the existing scratch lookup
+and miss transfers. Dedicated pages count against the shared KV pool for the
+lifetime of the allocation. Page alignment and DCP ownership determine the
+per-rank reservation.
+
+The worker reports `DSA fixed resident prompt enabled` at startup. With
+`PD_SERVING_PERF=detail`, the per-request event `decoder_fixed_prompt_prewarm`
+reports the local `head_rows` and `tail_rows` after the transfer was submitted.
+
+After rebuilding, run the graph replay and attention comparison on an Ascend
+device from the vLLM-Ascend checkout.
+
+```bash
+python -m pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_dcp_free_slots_serving.py -k fixed_prompt_regions_graph_replay
+```
+
+To measure the effect, restart D workers with the budget set to `0` or to the
+chosen window, keeping inputs, output lengths, concurrency and initial cache
+conditions comparable. Compare TTFT and TPOT separately. Prewarming incurs an
+initial transfer and can reduce the number of new H2D transfers during decode.

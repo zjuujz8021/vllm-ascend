@@ -457,6 +457,7 @@ class TestResidentRequestState(unittest.TestCase):
             copy_to_gpu=MagicMock(),
         )
         runner._resident_scratch_capacity = 4096
+        runner._dsa_dcp_fixed_blocks = 0
 
         block_ids = np.full((2, 32), -1, dtype=np.int32)
         block_ids[0, :26] = np.arange(100, 126, dtype=np.int32)

@@ -544,6 +544,14 @@ class NPUWorker(WorkerBase):
             )
         ):
             raise ValueError("Rebuild vllm-ascend with the decoder DCP custom operators")
+        if envs_ascend.VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS > 0:
+            # Older binaries expose the same union and plan ops but ignore
+            # the fixed-page metadata, even after a successful H2D prewarm.
+            from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import FixedPromptRanges
+
+            record_width = getattr(torch.ops._C_ascend, "dsa_resident_prompt_record_width", None)
+            if record_width is None or record_width() != 1 + len(FixedPromptRanges._fields):
+                raise ValueError("Rebuild vllm-ascend with DCP resident_prompt support")
 
         from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
