@@ -12,6 +12,7 @@ pytest.importorskip("torch_npu", reason="serving kernels require CANN/torch-npu"
 from vllm_ascend import envs
 from vllm_ascend.distributed.kv_transfer.sparse_offload import resident_sorted_cache as resident
 from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.worker.dcp_kv_hit_trace import LayerSnapshot, count_hits
 
 ROOT = Path(__file__).resolve().parents[6]
 sys.path.insert(0, str(ROOT / "benchmarks/ops/resident_kernel_experiment"))
@@ -245,9 +246,14 @@ def test_fixed_prompt_regions_graph_replay(policy, world, rank, queries):
     serving_run(actual, world, rank, policy)
     torch.npu.synchronize()
     actual.reset_from(initial)
+    slots = actual["topk"].new_empty((1, 1, queries, actual["topk"].shape[-1]))
+    counts = slots.new_empty((1, 1, queries))
+    misses = slots.new_empty((1, 1))
+    tap = LayerSnapshot(slots[0], counts[0], misses[0])
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         serving_run(actual, world, rank, policy)
+        tap.packed(actual["topk"], actual.tensors[21][:, 0], actual["miss_counts"][:, 0])
     try:
         actual.reset_from(initial)
         resident.publish_fixed_prompt((state,), 0, 7, ranges)
@@ -290,6 +296,17 @@ def test_fixed_prompt_regions_graph_replay(policy, world, rank, queries):
         assert actual["miss_counts"][0, 0].item() == 1
         assert actual["miss_tokens"][0, 0].item() == replacement
         assert actual["topk"][0, 0, 1 : 1 + len(fixed_tokens)].tolist() == fixed_slots
+
+        # The serving runner broadcasts one frontier per request to all MTP
+        # rows. Select one new scratch token twice and keep the fixed/live set.
+        actual["boundary"].fill_(live)
+        for expected_scratch in ([0, 1], [1, 0]):
+            actual["topk"].copy_(initial["topk"])
+            actual["topk"][:, 0, 0] = replacement + 1
+            graph.replay()
+            result = count_hits(slots, counts, misses, actual.tensors[20], source.capacity)
+            assert result.tolist() == [[[*expected_scratch, len(fixed_tokens), 1]]]
+        actual["boundary"].copy_(initial["boundary"])
 
         # Reusing the row for the next request invalidates its fixed suffix.
         actual["topk"].copy_(initial["topk"])

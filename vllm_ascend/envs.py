@@ -219,6 +219,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS": lambda: int(
         os.getenv("VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS", "0")
     ),
+    # Optional D-side directory for per-request DCP decode KV hit/miss JSONL.
+    # Empty (default) disables collection. Set on all D ranks before capture. Non-sensitive.
+    "VLLM_ASCEND_DSA_KV_HIT_LOG_DIR": lambda: os.getenv("VLLM_ASCEND_DSA_KV_HIT_LOG_DIR", ""),
     # Value shards assigned to each MTP row by the sorted resident planner.
     # The request-wide shard count is MTP * shards_per_row. The value must be
     # a power of two in [1, 4]. Read once during model initialization so graph

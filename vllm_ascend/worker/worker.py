@@ -1412,6 +1412,9 @@ class NPUWorker(WorkerBase):
     def shutdown(self) -> None:
         from vllm_ascend.core.selected_kv import close_selected_kv_worker
 
+        trace = getattr(getattr(self, "model_runner", None), "dcp_hit_trace", None)
+        if trace is not None:
+            trace.close()
         graph_released = False
         super_shutdown_ok = False
         try:

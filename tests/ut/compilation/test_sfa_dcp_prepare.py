@@ -244,6 +244,44 @@ def test_direct_full_graph_pre_keeps_planner_storage(ops, request, monkeypatch, 
         assert h.state.register.call_args.args[1] is buffers
 
 
+@pytest.mark.parametrize("profile", ["fixed", "bounded"])
+def test_full_graph_records_kv_for_layer_without_an_indexer(request, tmp_path, profile):
+    from vllm_ascend.worker.dcp_kv_hit_trace import DcpKVHitTrace
+
+    h = request.getfixturevalue("handoff")
+    h.impl.layer_name, h.impl.skip_topk = "0", False
+    consumer = SimpleNamespace(**vars(h.impl))
+    consumer.layer_name, consumer.has_indexer, consumer.skip_topk = "1", False, True
+    draft = SimpleNamespace(**vars(h.impl))
+    modules = [SimpleNamespace(impl=impl) for impl in (h.impl, consumer)]
+    runner = SimpleNamespace(model=SimpleNamespace(modules=lambda: modules), max_num_reqs=2,
+                             drafter=SimpleNamespace(_draft_attn_layers={"mtp": SimpleNamespace(impl=draft)}),
+                             decode_threshold=2, dsa_index_topk=4, device="cpu")
+    bind = extract(ROOT / "vllm_ascend/worker/model_runner_v1.py", "_bind_dcp_hit_trace", {
+        "AscendSFAImpl": type(h.impl), "parse_layer_idx": int, "DcpKVHitTrace": DcpKVHitTrace,
+        "get_dcp_group": lambda: SimpleNamespace(rank_in_group=0), "logger": Mock(),
+    })
+    bind(runner, str(tmp_path))
+    trace = runner.dcp_hit_trace
+    try:
+        h.context.staged_sfa_graph_key = SimpleNamespace(query_profile=profile, request_capacity=2)
+        h.context.staged_sfa_route.graph_key = h.context.staged_sfa_graph_key
+        h.namespace["StagedSFAQueryProfile"] = SimpleNamespace(DECODE_BOUNDED="bounded")
+        h.metadata.sfa_dcp = SimpleNamespace(counts=torch.tensor([[2], [1]]))
+        h.metadata.cum_query_lens = torch.tensor([1, 2])
+        h.bridge[2].copy_(torch.arange(8).reshape(2, 1, 4))
+        h.bridge[4].fill_(1)
+        for impl in (h.impl, consumer, draft):
+            h.namespace["cross_layer_graph_pre"](impl, impl.layer_name, h.bridge[0], (), h.metadata, False, h.bridge[0])
+        assert trace.slots.shape[0] == 3
+        for snapshot in (h.impl.kv_hit_trace, consumer.kv_hit_trace, draft.kv_hit_trace):
+            assert snapshot.slots[:, 0].tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+            assert snapshot.counts.tolist() == [[2, 0], [1, 0]]
+            assert snapshot.misses.tolist() == [1, 1]
+    finally:
+        trace.close()
+
+
 @pytest.mark.parametrize("enabled,dtype", [(True, torch.bfloat16), (False, torch.bfloat16), (True, torch.float32)])
 def test_actual_bridge_keeps_buffers_and_other_outputs(ops, monkeypatch, enabled, dtype):
     _, copy_queries, calls = ops

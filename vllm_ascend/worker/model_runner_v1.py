@@ -118,7 +118,7 @@ import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.sfa_remap_boundary import prepare_native_sparse_boundaries
-from vllm_ascend.attention.sfa_v1 import _fixed_staged_decode_mtp, _get_indexer_types
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, _fixed_staged_decode_mtp, _get_indexer_types
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     ColdResumeMarkers,
@@ -214,6 +214,7 @@ from vllm_ascend.utils import (
     staged_sfa_graph_configuration_reasons,
     staged_sfa_graph_configured,
 )
+from vllm_ascend.worker.dcp_kv_hit_trace import DcpKVHitTrace
 from vllm_ascend.worker.dsa_shared_pool import reshape_dsa_shared_pool_raw
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 from vllm_ascend.worker.pcp_utils import PCPManager
@@ -941,6 +942,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         torch.npu.synchronize()
 
     def _update_states(self, scheduler_output: SchedulerOutput) -> None:
+        if getattr(self, "dcp_hit_trace", None) is not None:
+            self.dcp_hit_trace.finish(scheduler_output.finished_req_ids)
         prewarming = bool(getattr(self, "_prompt_prewarm_states", ()))
         if prewarming:
             for req_id in scheduler_output.finished_req_ids:
@@ -2848,6 +2851,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 hidden_states = self._model_forward(
                     num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
                 )
+            if getattr(self, "dcp_hit_trace", None) is not None:
+                self.dcp_hit_trace.before_sampling(self.input_batch, num_scheduled_tokens_np)
             if cold_perf_req_ids:
                 cold_perf_forward_end = time.perf_counter()
                 log_cold_perf_event(
@@ -3270,7 +3275,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                         draft_method=getattr(self.drafter, "method", None),
                     )
 
-
+            if getattr(self, "dcp_hit_trace", None) is not None:
+                self.dcp_hit_trace.record(self._dsa_dcp_origins.gpu)
             if prefill_marks is not None:
                 prefill_marks.append(time.perf_counter())
             if has_kv_transfer_group():
@@ -5967,6 +5973,9 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
             if envs_ascend.VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN:
                 self._bind_shared_resident_plans()
+            directory = envs_ascend.VLLM_ASCEND_DSA_KV_HIT_LOG_DIR
+            if directory and self.dsa_decoder_dcp and self.dsa_resident_cache:
+                self._bind_dcp_hit_trace(directory)
         self.model_memory_usage = m.consumed_memory
         logger.info("Loading model weights took %.4f GB", m.consumed_memory / float(2**30))
 
@@ -7502,6 +7511,22 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     )
                 set_draft_graph_params(sorted(draft_graph_sizes))
 
+
+    def _bind_dcp_hit_trace(self, directory: str) -> None:
+        layers = {}
+        for layer in self.model.modules():
+            impl = getattr(layer, "impl", None)
+            if isinstance(impl, AscendSFAImpl):
+                layers[parse_layer_idx(impl.layer_name)] = impl
+        if not layers:
+            raise ValueError("DCP KV hit tracing could not find any target SFA attention layers")
+        draft_layers = getattr(getattr(self, "drafter", None), "_draft_attn_layers", {})
+        draft_impls = [layer.impl for layer in draft_layers.values() if isinstance(layer.impl, AscendSFAImpl)]
+        self.dcp_hit_trace = DcpKVHitTrace(
+            directory, layers.values(), draft_impls, self.max_num_reqs, self.decode_threshold, self.dsa_index_topk,
+            self.device, get_dcp_group(),
+        )
+        logger.info("DCP KV hit tracing enabled: directory=%s KV layers=%d", directory, len(layers) + len(draft_impls))
 
     def _bind_shared_resident_plans(self) -> None:
         """Resolve structural target groups once; never group by buffer identity."""

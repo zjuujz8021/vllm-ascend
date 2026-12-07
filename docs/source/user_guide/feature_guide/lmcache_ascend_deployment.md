@@ -184,3 +184,40 @@ To measure the effect, restart D workers with the budget set to `0` or to the
 chosen window, keeping inputs, output lengths, concurrency and initial cache
 conditions comparable. Compare TTFT and TPOT separately. Prewarming incurs an
 initial transfer and can reduce the number of new H2D transfers during decode.
+
+#### Per-request DCP KV hit counts
+
+To collect hit counts, set `VLLM_ASCEND_DSA_KV_HIT_LOG_DIR` to an output
+directory on all D workers before starting the service. The default is empty
+(disabled). DCP rank 0 of the serving replica writes one `<request_id>.jsonl`
+file. Each line records one decode round, starting at round 0. The first
+D-side query at the final prompt position counts as decode. The trace skips
+earlier prefill chunks.
+
+```json
+{"request_id":"A","round":0,"topk_total":8,"scratch_hit":1,"scratch_miss":2,"fixed_hit":3,"live_hit":2}
+```
+
+Each round sums the KV accesses of every participating SFA attention layer,
+including the MTP layer, across the replica's DCP ranks. Within a layer the
+planner merges both verification queries. If they both miss on position 20,
+the transfer list contains one row for position 20 and `scratch_miss`
+increases by one. If another layer also needs that position, it contributes
+its own KV row, even when the two layers share a Top-K plan.
+
+* `scratch_hit` counts selected positions already in dynamic scratch.
+* `scratch_miss` counts unique rows the planner requested for transfer.
+* `fixed_hit` counts accesses served by the prewarmed head or tail.
+* `live_hit` counts accesses served directly by the live pages. For a dense
+  resident request this includes its directly accessible prompt.
+* `topk_total` is the sum of those four counts. With MTP=1 and K=2048 the
+  upper bound is 4096 per layer. The total across layers can exceed 4096.
+
+For accesses routed to historical KV, the denominator is
+`fixed_hit + scratch_hit + scratch_miss`. Of these, `scratch_hit + scratch_miss`
+fell outside the ready fixed region, and only `scratch_miss` needed a transfer.
+Direct reads from live pages are tallied separately.
+
+Use a separate run for latency measurements: tracing snapshots slot IDs on
+the NPU, deduplicates them and reduces the counters across DCP ranks each
+round. Only the aggregated counters are copied to the host.

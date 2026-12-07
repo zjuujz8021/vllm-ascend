@@ -321,9 +321,17 @@ def test_native_dcp_mixed_rows_reuse_one_shared_plan_and_copy_each_layer(monkeyp
     )
     impl._plan_native_dcp_topk = lambda *args: plan(impl, *args)
     query = torch.empty((4, 2, 512))
+    producer_trace, consumer_trace = Mock(), Mock()
+    impl.kv_hit_trace = producer_trace
     forward(impl, "producer", query, None, (), raw, metadata, dcp)
     impl.skip_topk = True
+    impl.kv_hit_trace = consumer_trace
     forward(impl, "consumer", query, None, (), raw, metadata, dcp)
+    for tap in (producer_trace, consumer_trace):
+        tap.query_rows.assert_called_once()
+        selected, valid, missing, ends = tap.query_rows.call_args.args
+        assert selected is dcp.topk and valid.equal(dcp.counts[:, 0])
+        assert missing is counts and ends is metadata.cum_query_lens
     assert raw.equal(snapshot)
     assert trace == ["prepare", "plan", "load:producer", "attention", "load:consumer", "attention"]
 

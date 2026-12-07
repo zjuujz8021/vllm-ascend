@@ -2138,6 +2138,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     understand this class
     """
 
+    kv_hit_trace = None  # Optional snapshot of this attention layer's KV access.
+
     # Supports forward using the all-gather o_proj weight for decode requests when Sharded CP is enabled.
     o_proj_full_pool: torch.Tensor | None = None
 
@@ -3750,6 +3752,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             payload = self._plan_native_dcp_topk(topk, metadata, dcp)
             dcp.last_plan = (shared, payload) if shared is not None else None
         misses, miss_counts, slots = payload
+        if (trace := getattr(self, "kv_hit_trace", None)) is not None:
+            trace.query_rows(dcp.topk, dcp.counts[:, 0], miss_counts, metadata.cum_query_lens)
         wait_for_kv_layer_from_connector(
             layer_name, selected_tokens=misses, request_ids=metadata.req_ids,
             target_slot_mapping=slots, selected_token_counts=miss_counts,
@@ -4691,7 +4695,16 @@ class AscendSFAImpl(MLAAttentionImpl):
             **({"query_ready": query_ready} if query_ready is not None else {}),
             **({"query_first": True} if query_first else {}),
         )
-        if copy_bridge or getattr(attn_metadata, "sfa_dcp", None) is None:
+        dcp = getattr(attn_metadata, "sfa_dcp", None)
+        if dcp is not None and (trace := getattr(self, "kv_hit_trace", None)) is not None:
+            # Every layer reaches this point, including consumers that returned
+            # early from pre-compute with a shared plan for their own KV.
+            _, _, attention_slots, _, miss_counts, _ = outputs
+            if graph_key.query_profile == StagedSFAQueryProfile.DECODE_BOUNDED:
+                trace.query_rows(attention_slots, dcp.counts[:, 0], miss_counts, attn_metadata.cum_query_lens)
+            else:
+                trace.packed(attention_slots, dcp.counts[:, 0], miss_counts)
+        if copy_bridge or dcp is None:
             # Ordinary SFA still needs contiguous query planes. A DCP full
             # graph packs projections directly into its all-gather input.
             outputs = self._copy_to_staged_sfa_bridge(hidden_states, outputs, copy_payload=copy_bridge)
