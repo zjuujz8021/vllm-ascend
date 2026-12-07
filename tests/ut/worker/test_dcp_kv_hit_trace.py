@@ -38,8 +38,8 @@ def _dcp_worker(rank, init_file, output):
         batch = SimpleNamespace(
             num_reqs=3,
             req_ids=["A", "B", "prefill"],
-            num_computed_tokens_cpu=[100, 99, 0],
-            num_prompt_tokens=[100, 100, 100],
+            num_computed_tokens_cpu=[100, 127, 0],
+            num_prompt_tokens=[100, 128, 100],
         )
         trace.before_sampling(batch, [2, 1, 3])
         # The same scratch miss and live hit appear in both draft lanes.
@@ -52,17 +52,19 @@ def _dcp_worker(rank, init_file, output):
         trace.record(torch.tensor([16, 0, 0]))
 
         batch.num_reqs, batch.req_ids = 2, ["B", "A"]
-        batch.num_computed_tokens_cpu = [101, 102]
+        batch.num_computed_tokens_cpu = [129, 102]
+        batch.num_prompt_tokens = [128, 100]
         # Exact Q1 after Q2 must clear the second lane of the previous step.
+        # B has no valid selections on either rank in this round.
         producer.kv_hit_trace.packed(
             torch.tensor([[1, 2, 999, 999], [8, 20, 999, 999]]),
-            torch.tensor([2, 2] if rank == 0 else [0, 0]),
+            torch.tensor([0, 2] if rank == 0 else [0, 0]),
             torch.zeros(2, dtype=torch.int32),
         )
         # With independent plans the second layer can miss on the same token.
         consumer.kv_hit_trace.packed(
             torch.tensor([[1, 2, 999, 999], [3, 20, 999, 999]]),
-            torch.tensor([2, 2] if rank == 0 else [0, 0]),
+            torch.tensor([0, 2] if rank == 0 else [0, 0]),
             torch.tensor([0, 1 if rank == 0 else 0]),
         )
         trace.before_sampling(batch, [1, 1])
@@ -81,18 +83,20 @@ def test_dcp_sum_and_one_log_per_request(tmp_path):
     records = [json.loads(line) for line in (output / "A.jsonl").read_text().splitlines()]
     assert records == [
         {
-            "request_id": "A",
             "round": 0,
+            "prompt_len": 100,
             "topk_total": 18,
+            "cache_miss_rate": 5 / 18,
             "scratch_hit": 2,
             "scratch_miss": 5,
             "fixed_hit": 6,
             "live_hit": 5,
         },
         {
-            "request_id": "A",
             "round": 1,
+            "prompt_len": 100,
             "topk_total": 4,
+            "cache_miss_rate": 0.25,
             "scratch_hit": 0,
             "scratch_miss": 1,
             "fixed_hit": 1,
@@ -100,5 +104,7 @@ def test_dcp_sum_and_one_log_per_request(tmp_path):
         },
     ]
     dense = [json.loads(s) for s in (output / "B.jsonl").read_text().splitlines()]
-    assert [r["live_hit"] for r in dense] == [4, 4]
+    assert [r["prompt_len"] for r in dense] == [128, 128]
+    assert [r["cache_miss_rate"] for r in dense] == [0.0, None]
+    assert [r["live_hit"] for r in dense] == [4, 0]
     assert all(r["topk_total"] == r["live_hit"] for r in dense)

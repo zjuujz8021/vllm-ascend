@@ -92,7 +92,7 @@ class DcpKVHitTrace:
         # Freeze row ownership before sampling updates the batch.
         requests = batch.num_reqs
         self.entries = [
-            (i, req_id)
+            (i, req_id, int(batch.num_prompt_tokens[i]))
             for i, req_id in enumerate(batch.req_ids[:requests])
             if 0 < scheduled_counts[i] <= self.slots.shape[2]
             and batch.num_computed_tokens_cpu[i] >= batch.num_prompt_tokens[i] - 1
@@ -122,9 +122,9 @@ class DcpKVHitTrace:
         while self.pending and (len(self.pending) >= 2 or self.pending[0].done()):
             self.pending.popleft().result()
         steps = []
-        for i, req_id in entries:
+        for i, req_id, prompt_len in entries:
             step = self.rounds.get(req_id, 0)
-            steps.append((i, req_id, step))
+            steps.append((i, req_id, step, prompt_len))
             self.rounds[req_id] = step + 1
         host, ready = counters, None
         if counters.device.type == "npu":
@@ -138,9 +138,16 @@ class DcpKVHitTrace:
         if ready is not None:
             ready.synchronize()
         values = host.tolist()
-        for row, req_id, step in steps:
-            counts = values[row]
-            record = {"request_id": req_id, "round": step, "topk_total": sum(counts), **dict(zip(FIELDS, counts))}
+        for row, req_id, step, prompt_len in steps:
+            counts = dict(zip(FIELDS, values[row]))
+            topk_total = sum(counts.values())
+            record = {
+                "round": step,
+                "prompt_len": prompt_len,
+                "topk_total": topk_total,
+                "cache_miss_rate": counts["scratch_miss"] / topk_total if topk_total else None,
+                **counts,
+            }
             try:
                 if step == 0:
                     self.directory.mkdir(parents=True, exist_ok=True)

@@ -190,12 +190,13 @@ initial transfer and can reduce the number of new H2D transfers during decode.
 To collect hit counts, set `VLLM_ASCEND_DSA_KV_HIT_LOG_DIR` to an output
 directory on all D workers before starting the service. The default is empty
 (disabled). DCP rank 0 of the serving replica writes one `<request_id>.jsonl`
-file. Each line records one decode round, starting at round 0. The first
+file. Each line records one decode round, starting at round 0, and the
+request's original input length in tokens (`prompt_len`). The first
 D-side query at the final prompt position counts as decode. The trace skips
 earlier prefill chunks.
 
 ```json
-{"request_id":"A","round":0,"topk_total":8,"scratch_hit":1,"scratch_miss":2,"fixed_hit":3,"live_hit":2}
+{"round":0,"prompt_len":65536,"topk_total":8,"cache_miss_rate":0.25,"scratch_hit":1,"scratch_miss":2,"fixed_hit":3,"live_hit":2}
 ```
 
 Each round sums the KV accesses of every participating SFA attention layer,
@@ -212,6 +213,9 @@ its own KV row, even when the two layers share a Top-K plan.
   resident request this includes its directly accessible prompt.
 * `topk_total` is the sum of those four counts. With MTP=1 and K=2048 the
   upper bound is 4096 per layer. The total across layers can exceed 4096.
+* `cache_miss_rate` is `scratch_miss / topk_total` after summing across
+  layers and DCP ranks. It ranges from 0 to 1 and is `null` when the round
+  contains no valid selections.
 
 For accesses routed to historical KV, the denominator is
 `fixed_hit + scratch_hit + scratch_miss`. Of these, `scratch_hit + scratch_miss`
