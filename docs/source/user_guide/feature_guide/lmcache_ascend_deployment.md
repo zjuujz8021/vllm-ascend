@@ -222,6 +222,18 @@ For accesses routed to historical KV, the denominator is
 fell outside the ready fixed region, and only `scratch_miss` needed a transfer.
 Direct reads from live pages are tallied separately.
 
+Each D node also writes `total.jsonl` in its trace directory. Point both
+local DP replicas at the same node-local directory. Use a fresh directory per
+experiment to keep runs separate. A replica refreshes the file after its last
+active traced request finishes and on worker shutdown.
+
+Rows are sorted by decode round and have the request-row fields except
+`prompt_len`. Each metric is the arithmetic mean over requests with a row
+for that round. The final row has `"round":"all"` and averages the per-round
+means with equal weight per round. At both levels, `cache_miss_rate` averages
+the defined rates and is `null` if none are defined. Zero counts still
+participate in the count averages.
+
 Use a separate run for latency measurements: tracing snapshots slot IDs on
 the NPU, deduplicates them and reduces the counters across DCP ranks each
 round. Only the aggregated counters are copied to the host.

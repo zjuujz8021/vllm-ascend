@@ -79,7 +79,7 @@ def _dcp_worker(rank, init_file, output):
 def test_dcp_sum_and_one_log_per_request(tmp_path):
     output = tmp_path / "logs"
     mp.spawn(_dcp_worker, args=(str(tmp_path / "rendezvous"), str(output)), nprocs=2)
-    assert sorted(p.name for p in output.iterdir()) == ["A.jsonl", "B.jsonl"]
+    assert sorted(p.name for p in output.glob("*.jsonl")) == ["A.jsonl", "B.jsonl", "total.jsonl"]
     records = [json.loads(line) for line in (output / "A.jsonl").read_text().splitlines()]
     assert records == [
         {
@@ -108,3 +108,53 @@ def test_dcp_sum_and_one_log_per_request(tmp_path):
     assert [r["cache_miss_rate"] for r in dense] == [0.0, None]
     assert [r["live_hit"] for r in dense] == [4, 0]
     assert all(r["topk_total"] == r["live_hit"] for r in dense)
+    summary = [json.loads(s) for s in (output / "total.jsonl").read_text().splitlines()]
+    assert summary[0] == {
+        "round": 0,
+        "topk_total": 11,
+        "cache_miss_rate": 5 / 36,
+        "scratch_hit": 1,
+        "scratch_miss": 2.5,
+        "fixed_hit": 3,
+        "live_hit": 4.5,
+    }
+    assert [r["round"] for r in summary] == [0, 1, "all"]
+    assert [r["cache_miss_rate"] for r in summary] == [5 / 36, 0.25, (5 / 36 + 0.25) / 2]
+
+
+def test_node_summary_across_replicas_and_unequal_request_lengths(tmp_path):
+    def replica():
+        return DcpKVHitTrace(tmp_path, [], [], 1, 1, 4, "cpu", SimpleNamespace(rank_in_group=0))
+
+    def write(trace, req_id, step, counters):
+        trace.writer.submit(trace._write, [(0, req_id, step, 16)], torch.tensor([counters]), None)
+        trace.rounds[req_id] = step + 1
+
+    def read_total():
+        return [json.loads(s) for s in (tmp_path / "total.jsonl").read_text().splitlines()]
+
+    a, b = replica(), replica()
+    try:
+        write(a, "total", 0, [0, 2, 0, 0])
+        write(b, "long", 0, [4, 0, 0, 0])
+        write(b, "long", 1, [0, 0, 0, 10])
+        write(b, "long", 2, [0, 0, 0, 0])
+        a.finish(["total"])
+        b.finish(["long"])
+        for trace in (a, b):
+            trace.writer.submit(lambda: None).result()
+        rows = read_total()
+        assert [row["round"] for row in rows] == [0, 1, 2, "all"]
+        assert [row["topk_total"] for row in rows] == [3, 10, 0, 13 / 3]
+        assert [row["cache_miss_rate"] for row in rows] == [0.5, 0.0, None, 0.25]
+        assert [row["scratch_miss"] for row in rows] == [1, 0, 0, 1 / 3]
+        assert (tmp_path / "%74otal.jsonl").is_file()
+
+        # A reused request ID replaces its previous trace in this directory.
+        write(a, "long", 0, [0, 0, 8, 0])
+    finally:
+        a.close()
+        b.close()
+    rows = read_total()
+    assert [row["round"] for row in rows] == [0, "all"]
+    assert all(row["topk_total"] == 5 and row["fixed_hit"] == 4 for row in rows)

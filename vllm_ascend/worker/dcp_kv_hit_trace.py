@@ -11,8 +11,9 @@ from urllib.parse import quote
 import torch
 import torch.distributed as dist
 
+from vllm_ascend.worker.dcp_kv_hit_summary import FIELDS, NodeRoundSummary, atomic_text_file
+
 logger = logging.getLogger(__name__)
-FIELDS = ("scratch_hit", "scratch_miss", "fixed_hit", "live_hit")
 
 
 class LayerSnapshot:
@@ -80,13 +81,19 @@ class DcpKVHitTrace:
         self.writer = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="kv-hit-log") if group.rank_in_group == 0 else None
         )
+        self.summary = NodeRoundSummary(self.directory) if self.writer is not None else None
         self.pending = deque()
         self.rounds = {}
         self.entries = []
 
     def finish(self, req_ids):
+        finished = False
         for req_id in req_ids:
-            self.rounds.pop(req_id, None)
+            if self.rounds.pop(req_id, None) is not None:
+                finished = True
+        if finished and not self.rounds:
+            # The single writer drains this replica's queued request rows first.
+            self.writer.submit(self.summary.publish)
 
     def before_sampling(self, batch, scheduled_counts):
         # Freeze row ownership before sampling updates the batch.
@@ -151,8 +158,10 @@ class DcpKVHitTrace:
             try:
                 if step == 0:
                     self.directory.mkdir(parents=True, exist_ok=True)
-                path = self.directory / (quote(req_id, safe="") + ".jsonl")
-                with path.open("w" if step == 0 else "a", encoding="utf-8") as stream:
+                name = "%74otal" if req_id == "total" else quote(req_id, safe="")
+                path = self.directory / (name + ".jsonl")
+                output = atomic_text_file(path) if step == 0 else path.open("a", encoding="utf-8")
+                with output as stream:
                     stream.write(json.dumps(record) + "\n")
             except OSError:
                 logger.exception("Could not write DCP KV hit trace for request %r", req_id)
@@ -160,3 +169,4 @@ class DcpKVHitTrace:
     def close(self):
         if self.writer is not None:
             self.writer.shutdown(wait=True)
+            self.summary.publish()
