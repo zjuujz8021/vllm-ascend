@@ -212,7 +212,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS": lambda: int(
         os.getenv("VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS", "0")
     ),
-    # Total global prompt tokens per compact DCP request to retain in fixed
+    # Total global prompt tokens per compact decode request to retain in fixed
     # Group-0 HBM pages. Keep the first page first, then use the rest for the
     # prompt suffix. Non-negative, 0 (default) disables. Non-sensitive;
     # set on D workers before startup so admission and graph replay agree.

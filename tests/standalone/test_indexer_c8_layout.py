@@ -304,11 +304,11 @@ def test_prefill_rebind_owns_physical_metadata_for_each_bank(api):
     assert cleared.indexer_c8_block_table is cleared.indexer_c8_slot_mapping is None
 
 
-@pytest.mark.parametrize("prefill,connector,dcp", [
-    (False, False, None), (False, True, None), (True, False, None), (True, True, None),
-    (False, True, 4),
+@pytest.mark.parametrize("prefill,connector,dcp,budget", [
+    (False, False, None, 16384), (False, True, None, 0), (False, True, None, 16384),
+    (True, False, None, 0), (True, True, None, 16384), (False, True, 4, 16384),
 ])
-def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch, prefill, connector, dcp):
+def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch, prefill, connector, dcp, budget):
     from types import ModuleType
     from unittest.mock import Mock
 
@@ -328,7 +328,8 @@ def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch,
     interface = ModuleType("vllm.v1.kv_cache_interface")
     interface.MLAAttentionSpec = spec_type
     monkeypatch.setitem(sys.modules, interface.__name__, interface)
-    ns = dict(api, has_ec_transfer=lambda: False, get_layers_from_vllm_config=lambda *_: layers,
+    ns = dict(api, envs_ascend=NS(VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS=budget),
+              has_ec_transfer=lambda: False, get_layers_from_vllm_config=lambda *_: layers,
               AttentionLayerBase=object, Attention=type("UnusedAttention", (), {}),
               MLAAttention=mla_type, MLAAttentionSpec=spec_type, AttentionSpec=spec_type,
               MambaBase=type("UnusedMamba", (), {}), MambaSpec=type("UnusedMambaSpec", (), {}),
@@ -337,7 +338,8 @@ def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch,
     runner = ns["Runner"]()
     runner.layerwise_prefill_p_node = prefill
     runner.use_sparse = runner.dsa_unbundle = runner.dsa_shared_pool = True
-    runner._prompt_prewarm_tokens = 16384
+    runner._prompt_prewarm_tokens = budget or 8192  # Legacy scratch prewarm does not reserve fixed pages.
+    runner.is_kv_consumer, runner.dsa_resident_cache, runner.use_cp = connector, not prefill, False
     runner.use_sparse_c8_indexer = runner.dsa_free_paged = False
     runner.block_size, runner.sparse_head_dim = 128, (512, 64, 128)
     runner.kv_cache_dtype, runner.device = torch.bfloat16, torch.device("cpu")
@@ -359,7 +361,7 @@ def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch,
     index = specs["model.layers.0.self_attn.indexer.k_cache"]
     assert latent.dsa_dcp_size == dcp
     assert index.dsa_dcp_size == (1 if dcp else None)
-    assert latent.dsa_compact_startup_resident_prompt_tokens == (16384 if dcp else 0)
+    assert latent.dsa_compact_startup_resident_prompt_tokens == (budget if connector and not prefill else 0)
     assert index.dsa_compact_startup_resident_prompt_tokens == 0
     if dcp:
         assert latent.dsa_compact_startup_scratch_tokens == 2048

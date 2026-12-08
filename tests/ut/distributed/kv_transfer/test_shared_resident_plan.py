@@ -33,16 +33,18 @@ registry = load_source(
 )
 
 
-@pytest.mark.parametrize("mode", ["baseline", "membership", "dcp"])
+@pytest.mark.parametrize("mode", ["baseline", "membership", "local_fixed", "dcp"])
 def test_resident_dispatch_keeps_selected_counts_separate_from_misses(monkeypatch, mode):
     union_name = {
         "baseline": "npu_dsa_resident_sharded_union_",
         "membership": "npu_dsa_resident_membership_union_",
+        "local_fixed": "npu_dsa_resident_fixed_union_",
         "dcp": "npu_dsa_resident_dcp_union_",
     }[mode]
     plan_name = {
         "baseline": "npu_dsa_resident_sorted_plan_",
         "membership": "npu_dsa_resident_membership_plan_",
+        "local_fixed": "npu_dsa_resident_fixed_plan_",
         "dcp": "npu_dsa_resident_dcp_plan_",
     }[mode]
     union, plan = Mock(), Mock()
@@ -59,11 +61,11 @@ def test_resident_dispatch_keeps_selected_counts_separate_from_misses(monkeypatc
     dcp = resident.ResidentDcpLayout(4, 2, origins, counts) if mode == "dcp" else None
     resident.prepare_resident_sharded_union_(
         topk, topk[:, 0, 0], topk[:, 0, 0], indices, generations, state, workspace,
-        mtp=2, query_membership=mode == "membership", dcp=dcp,
+        mtp=2, query_membership=mode == "membership", fixed_prompt=mode == "local_fixed", dcp=dcp,
     )
     tokens, misses, slots = resident.prepare_sorted_resident_cache_fused_(
         topk, table, indices, generations, state, workspace,
-        block_size=128, query_membership=mode == "membership", dcp=dcp,
+        block_size=128, query_membership=mode == "membership", fixed_prompt=mode == "local_fixed", dcp=dcp,
     )
     assert tokens is workspace.miss_tokens and slots is workspace.target_slots
     assert misses.data_ptr() == workspace.miss_counts.data_ptr()
@@ -93,7 +95,7 @@ def methods(path, names, namespace):
 
 @pytest.mark.parametrize("dcp,new,old,expected", [
     (True, 0, 16384, 0), (True, 6000, 0, 6000), (True, 1000000, 0, 30000),
-    (False, 16384, 0, 0), (False, 0, 1000000, 1000000),
+    (False, 16384, 0, 16384), (False, 16384, 8192, 16384), (False, 1000000, 0, 30000), (False, 0, 1000000, 1000000),
 ])
 def test_effective_prompt_budget(dcp, new, old, expected):
     envs = NS(VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS=new, VLLM_ASCEND_DSA_PROMPT_TAIL_PREWARM_TOKENS=old)
@@ -112,7 +114,7 @@ def test_fixed_prompt_published_once_after_connector_copy(copied):
     runner.dsa_decoder_dcp, runner.dcp_size, runner.dcp_rank = True, 2, 1
     runner._prompt_prewarm_states = (state,)
     runner._prompt_prewarm_attempted = {}
-    runner._dsa_dcp_fixed_start_block, runner._dsa_dcp_fixed_blocks = 32, 1
+    runner._fixed_prompt_start_block, runner._fixed_prompt_blocks = 32, 1
     runner._prompt_prewarm_tokens = 136
     runner._resident_state_indices = NS(np=np.array([1, 0]))
     runner._resident_state_generations = NS(np=np.array([23, 25]))
@@ -143,7 +145,44 @@ def test_fixed_prompt_published_once_after_connector_copy(copied):
     assert state.generations[1, 1:7].tolist() == [24, 248, 255, 4096 - 120, 0, 0]
 
 
-@pytest.mark.parametrize("world", [2, 4, 8])
+@pytest.mark.parametrize("length,frontier,expected", [
+    (900, 800, (*range(128), *range(712, 800))),  # Original prompt suffix on a partial hit.
+    (500, 480, (*range(128), *range(384, 480))),  # Use the last 96 recoverable suffix rows.
+    (900, 300, tuple(range(44))),                 # Live begins inside the head reservation.
+    (900, 256, ()),                               # No safe destination after scratch yet.
+])
+def test_local_prewarm_preserves_unshifted_live_slots(monkeypatch, length, frontier, expected):
+    state = resident.allocate_sorted_resident_state(1, 1, 1, device=torch.device("cpu"))
+    connector = Mock()
+    connector.prewarm_prompt_tail.return_value = True
+    ns = dict(vars(resident), get_kv_transfer_group=lambda: connector, log_cold_perf_event=Mock())
+    runner = methods("vllm_ascend/worker/model_runner_v1.py", {"_prewarm_prompt_kv"}, ns)()
+    runner.dsa_decoder_dcp, runner.dcp_size, runner.dcp_rank = False, 1, 0
+    runner._fixed_prompt_start_block, runner._fixed_prompt_blocks = 2, 3
+    runner._prompt_prewarm_states, runner._prompt_prewarm_tokens = (state,), 316
+    runner._prompt_prewarm_attempted = {}
+    runner._resident_state_indices = NS(np=np.array([0]))
+    runner._resident_state_generations = NS(np=np.array([7]))
+    pages = np.array([[31, 45, 19, 24, 11, 73, 75, 2]])
+    table = NS(block_size=128, block_table=NS(np=pages))
+    runner.input_batch = NS(num_reqs=1, req_ids=["r"], block_table=[table],
+                            num_prompt_tokens=[length], num_computed_tokens_cpu=[length - 1])
+    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.prompt_tail_prewarm",
+                        NS(non_dcp_prompt_tail_frontiers=lambda *args: {"r": frontier}))
+    for _ in range(2):
+        runner._prewarm_prompt_kv(NS(), None, None)
+    if not expected:
+        connector.prewarm_prompt_tail.assert_not_called()
+        assert state.generations[0, 1].item() == -1
+        return
+    logical = np.arange(256, 256 + len(expected))
+    assert logical.max() < frontier
+    targets = tuple((pages[0, logical // 128] * 128 + logical % 128).tolist())
+    connector.prewarm_prompt_tail.assert_called_once_with("r", expected, targets)
+    assert state.generations[0, 1].item() == 7
+
+
+@pytest.mark.parametrize("world", [1, 2, 4, 8])
 def test_fixed_prompt_addresses_match_scatter_across_stripes(world):
     block, scratch_pages, fixed_pages = 128, 32, 40
     length, window = 138307, (scratch_pages + 3) * block * world + 57
@@ -194,7 +233,8 @@ def test_only_reserved_pages_change_fixed_tail_generation():
     runner._resident_state_indices = NS(np=np.zeros(1, np.int32), gpu=torch.zeros(1), copy_to_gpu=Mock())
     runner._resident_state_generations = NS(np=np.zeros(1, np.int64), gpu=torch.zeros(1), copy_to_gpu=Mock())
     runner._resident_scratch_capacity = 4096
-    runner._dsa_dcp_fixed_start_block, runner._dsa_dcp_fixed_blocks = 32, 8
+    runner.dsa_decoder_dcp = True
+    runner._fixed_prompt_start_block, runner._fixed_prompt_blocks = 32, 8
     pages = np.arange(42).reshape(1, -1)
     table = NS(num_blocks_per_row=[42], block_size=128, block_table=NS(np=pages))
     runner.input_batch = NS(block_table=[table], req_ids=["r"])
@@ -249,6 +289,7 @@ def impl(api, index, raw, *, shared=False, mtp=1):
         shared_resident_plan=None,
         dsa_resident_cache=True,
         _resident_query_membership=False,
+        _local_fixed_prompt=False,
         decode_threshold=mtp,
         index_topk=2048,
         block_size=128,

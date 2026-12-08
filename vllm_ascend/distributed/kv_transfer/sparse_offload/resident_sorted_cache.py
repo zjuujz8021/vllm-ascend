@@ -138,7 +138,7 @@ class FixedPromptRanges(NamedTuple):
 
 def fixed_prompt_layout(
     prompt_len: int, frontier: int, window: int, block_size: int, world_size: int, rank: int,
-    block_ids: np.ndarray, first_slot: int,
+    block_ids: np.ndarray, first_slot: int, *, max_rows: int | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...], FixedPromptRanges]:
     """Pack this rank's first prompt block and suffix in the fixed pages."""
     available_end = min(prompt_len, frontier)
@@ -146,6 +146,9 @@ def fixed_prompt_layout(
     head_end = min(available_end, head_budget) if rank == 0 else 0
     tail_budget = window - head_budget
     tail_start = max(head_budget, prompt_len - tail_budget)
+    if max_rows is not None:
+        head_end = min(head_end, max_rows)
+        tail_budget = min(tail_budget, max_rows - head_end)
     tail = _rank_positions(tail_start, available_end, block_size, world_size, rank, tail_budget)
     positions = (*range(head_end), *tail.tolist())
     # The planner sees absolute token positions. After DCP ownership filtering
@@ -163,8 +166,8 @@ def publish_fixed_prompt(
     states: tuple[SortedResidentState, ...], state_row: int, generation: int,
     ranges: FixedPromptRanges,
 ) -> None:
-    """Publish copied head/tail intervals to the DCP planner on this stream."""
-    # Lanes 1:7 are consumed by the DCP planner. Lane 0 belongs to the
+    """Publish copied head/tail intervals to the resident planner on this stream."""
+    # Lanes 1:7 are consumed by the resident planner. Lane 0 belongs to the
     # independently evictable scratch map, which may still be cold.
     descriptor = torch.tensor(
         (generation, *ranges), dtype=torch.int64, device=states[0].generations.device,
@@ -415,6 +418,7 @@ def prepare_resident_sharded_union_(
     *,
     mtp: int,
     query_membership: bool = False,
+    fixed_prompt: bool = False,
     dcp: ResidentDcpLayout | None = None,
 ) -> None:
     """Create sorted shards and intersect them with resident state."""
@@ -426,6 +430,8 @@ def prepare_resident_sharded_union_(
                 dcp_size=dcp.world_size,
                 dcp_rank=dcp.rank,
             )
+        elif fixed_prompt:
+            op = torch.ops._C_ascend.npu_dsa_resident_fixed_union_
         elif query_membership:
             op = torch.ops._C_ascend.npu_dsa_resident_membership_union_
         else:
@@ -582,6 +588,7 @@ def prepare_sorted_resident_cache_fused_(
     *,
     block_size: int,
     query_membership: bool = False,
+    fixed_prompt: bool = False,
     dcp: ResidentDcpLayout | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the production fused state update and top-k remap."""
@@ -595,6 +602,8 @@ def prepare_sorted_resident_cache_fused_(
                 dcp_size=dcp.world_size,
                 dcp_rank=dcp.rank,
             )
+        elif fixed_prompt:
+            op = torch.ops._C_ascend.npu_dsa_resident_fixed_plan_
         elif query_membership:
             op = torch.ops._C_ascend.npu_dsa_resident_membership_plan_
         else:

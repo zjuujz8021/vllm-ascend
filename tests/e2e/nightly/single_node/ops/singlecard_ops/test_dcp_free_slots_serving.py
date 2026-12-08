@@ -20,7 +20,7 @@ from dcp_workload import cold_case, make_trace  # noqa: E402
 from resident_experiment import _put_state, assert_result, make_case, membership_reference, reference  # noqa: E402
 
 
-def serving_run(case, world, rank, policy):
+def serving_run(case, world, rank, policy, *, fixed_prompt=False):
     state = resident.SortedResidentState(
         case["state_tokens"], case["state_slots"], case["state_counts"], case["state_generations"], case.dummy_base
     )
@@ -36,6 +36,7 @@ def serving_run(case, world, rank, policy):
         workspace,
         mtp=case.mtp,
         query_membership=True,
+        fixed_prompt=fixed_prompt,
         dcp=dcp,
     )
     resident.prepare_sorted_resident_cache_fused_(
@@ -47,6 +48,7 @@ def serving_run(case, world, rank, policy):
         workspace,
         block_size=128,
         query_membership=True,
+        fixed_prompt=fixed_prompt,
         dcp=dcp,
     )
 
@@ -302,6 +304,61 @@ def test_fixed_prompt_regions_graph_replay(policy, world, rank, queries):
         assert set(actual["miss_tokens"][0, : len(expected_misses)].tolist()) == expected_misses
         if queries == 2:
             assert actual.tensors[21][1, 0].item() == 0
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+
+
+@pytest.mark.parametrize("queries", [1, 2])
+def test_local_fixed_prompt_regions_graph_replay(policy, queries):
+    source = make_case(1, mtp=queries, scenario="cold")
+    block, length, budget = 128, 9000, 256
+    first_slot = source.capacity
+    fixed_pages = torch.tensor([45, 39], dtype=torch.int32)
+    table = torch.zeros((1, length // block + 1), dtype=torch.int32)
+    table[0, :first_slot // block] = source["block_table"][0]
+    table[0, first_slot // block:first_slot // block + 2] = fixed_pages
+    table[0, -1] = 73
+    source.tensors[19] = table
+    source["topk"].fill_(-1)
+    cold, head, tail, live = 400, 5, length - 3, length - 1
+    source["topk"][:, 0, :4] = torch.tensor([cold, head, tail, live])
+    source["boundary"].fill_(live)
+    source["state_generations"][0, 0] = -1
+    positions, targets, ranges = resident.fixed_prompt_layout(
+        length, live, budget, block, 1, 0, fixed_pages.numpy(), first_slot
+    )
+    destinations = dict(zip(positions, targets, strict=True))
+    initial, actual = source.clone("npu"), source.clone("npu")
+    state = resident.SortedResidentState(
+        actual["state_tokens"], actual["state_slots"], actual["state_counts"],
+        actual["state_generations"], actual.dummy_base,
+    )
+    serving_run(actual, 1, 0, policy, fixed_prompt=True)
+    torch.npu.synchronize()
+    actual.reset_from(initial)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        serving_run(actual, 1, 0, policy, fixed_prompt=True)
+    try:
+        actual.reset_from(initial)
+        resident.publish_fixed_prompt((state,), 0, 7, ranges)
+        for misses in (1, 0):
+            actual["topk"].copy_(initial["topk"])
+            graph.replay()
+            assert actual["miss_counts"][0, 0].item() == misses
+            if misses:
+                assert actual["miss_tokens"][0, 0].item() == cold
+            for row in actual["topk"][:, 0]:
+                scratch, h, t, direct, pad = row[:5].tolist()
+                assert 0 <= scratch < first_slot and direct == live and pad == -1
+                for slot, pos in ((h, head), (t, tail)):
+                    assert table[0, slot // block].item() * block + slot % block == destinations[pos]
+        actual["topk"].copy_(initial["topk"])
+        actual["request_generations"].add_(1)
+        graph.replay()
+        assert actual["miss_counts"][0, 0].item() == 3
+        assert set(actual["miss_tokens"][0, :3].tolist()) == {cold, head, tail}
     finally:
         torch.npu.synchronize()
         graph.reset()

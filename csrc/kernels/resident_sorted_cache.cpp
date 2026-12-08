@@ -66,6 +66,10 @@ constexpr uint32_t kShardSelectedEvictCount = 4;
 constexpr uint32_t kDcpBlockBits = 7;
 constexpr uint32_t kDcpBlockSize = 1U << kDcpBlockBits;
 constexpr uint32_t kDcpCountStride = 16;
+#endif
+
+#if defined(RESIDENT_DCP_SHARDING) || defined(RESIDENT_LOCAL_FIXED_PROMPT)
+#define RESIDENT_FIXED_PROMPT
 // The runner publishes generation and the two copied ranges after H2D.
 // Lane 0 of the same 64-byte record belongs to the dynamic cache.
 constexpr uint32_t kFixedGeneration = 1;
@@ -117,6 +121,9 @@ __aicore__ inline void IncludeFixedRange(
     AscendC::PipeBarrier<PIPE_V>();
 }
 
+#endif
+
+#ifdef RESIDENT_DCP_SHARDING
 __aicore__ inline void KeepDcpOwner(
     AscendC::LocalTensor<uint8_t> selected,
     AscendC::LocalTensor<uint8_t> ownerMask,
@@ -442,7 +449,7 @@ public:
         const int64_t requestedGeneration = ReadGlobalScalarFresh(requestStateGenerations_, request);
         const uint64_t record = static_cast<uint64_t>(safeState) * generationStride_;
         const int64_t storedGeneration = ReadGlobalScalarFresh(stateGenerations_, record);
-#ifdef RESIDENT_DCP_SHARDING
+#ifdef RESIDENT_FIXED_PROMPT
         int32_t tailStart = 0, tailEnd = 0, tailSlotBias = 0, headEnd = 0, headSlotBias = 0;
         if (realState && stateGenerations_.GetValue(record + kFixedGeneration) == requestedGeneration) {
             tailStart = static_cast<int32_t>(stateGenerations_.GetValue(record + kTailStart));
@@ -594,7 +601,7 @@ public:
                 beforeBoundaryMask.ReinterpretCast<uint16_t>(),
                 rowWidth_ / 16);
             AscendC::PipeBarrier<PIPE_V>();
-#ifdef RESIDENT_DCP_SHARDING
+#ifdef RESIDENT_FIXED_PROMPT
             // Only history reaches this mask. Live rows keep their own mapping.
             if (headEnd > 0) {
                 ExcludeFixedRange(selectedMask, shardMask, input, clamped, 0, headEnd, rowWidth_);
@@ -602,6 +609,8 @@ public:
             if (tailEnd > tailStart) {
                 ExcludeFixedRange(selectedMask, shardMask, input, clamped, tailStart, tailEnd, rowWidth_);
             }
+#endif
+#ifdef RESIDENT_DCP_SHARDING
             KeepDcpOwner(selectedMask, shardMask, input, work, indices,
                 dcpBits_, dcpRank_, rowWidth_);
 #endif
@@ -879,7 +888,7 @@ public:
             shardCounts_.SetValue(countOffset + kMembershipValidRows, static_cast<int32_t>(validRows));
             shardCounts_.SetValue(countOffset + kMembershipBoundary, boundaries[0]);
             shardCounts_.SetValue(countOffset + kMembershipBoundary + 1, boundaries[1]);
-#ifdef RESIDENT_DCP_SHARDING
+#ifdef RESIDENT_FIXED_PROMPT
             shardCounts_.SetValue(countOffset + kMembershipTailStart, tailStart);
             shardCounts_.SetValue(countOffset + kMembershipTailEnd, tailEnd);
             shardCounts_.SetValue(countOffset + kMembershipTailSlotBias, tailSlotBias);
@@ -2576,7 +2585,7 @@ public:
             Sync<AscendC::HardEvent::V_MTE2>();
         }
 
-        // Collect live entries from the original query. In DCP mode the copied
+        // Collect live entries from the original query. Prewarmed
         // prompt ranges can also be addressed directly from global token IDs.
         auto input = oldTokenBuf_.Get<int32_t>();
         auto clamped = currentTokenBuf_.Get<int32_t>();
@@ -2588,7 +2597,7 @@ public:
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Not(predicate.ReinterpretCast<uint16_t>(), predicate.ReinterpretCast<uint16_t>(), rowWidth_ / 16);
         AscendC::PipeBarrier<PIPE_V>();
-#ifdef RESIDENT_DCP_SHARDING
+#ifdef RESIDENT_FIXED_PROMPT
         const int32_t headEnd = shardCounts_.GetValue(countBase + kMembershipHeadEnd);
         const int32_t tailStart = shardCounts_.GetValue(countBase + kMembershipTailStart);
         const int32_t tailEnd = shardCounts_.GetValue(countBase + kMembershipTailEnd);
@@ -2602,6 +2611,7 @@ public:
         if (tailHistoryEnd > tailStart) {
             IncludeFixedRange(predicate, tailMask, input, clamped, tailStart, tailHistoryEnd, rowWidth_);
         }
+#ifdef RESIDENT_DCP_SHARDING
         KeepDcpOwner(predicate, priorSlotBuf_.Get<uint8_t>(), input, clamped, output,
             dcpBits_, dcpRank_, rowWidth_);
         // Translate global positions to rank-local positions, then apply the
@@ -2616,6 +2626,7 @@ public:
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Add(input, input, output, rowWidth_);
         AscendC::PipeBarrier<PIPE_V>();
+#endif
         if (headHistoryEnd > 0) {
             AscendC::Adds(clamped, input, shardCounts_.GetValue(countBase + kMembershipHeadSlotBias), rowWidth_);
             AscendC::PipeBarrier<PIPE_V>();
@@ -2624,8 +2635,10 @@ public:
             AscendC::Adds(output, input, shardCounts_.GetValue(countBase + kMembershipTailSlotBias), rowWidth_);
             AscendC::PipeBarrier<PIPE_V>();
         }
+#ifdef RESIDENT_DCP_SHARDING
         AscendC::Adds(input, input, ReadGlobalScalarFresh(liveOrigins_, request), rowWidth_);
         AscendC::PipeBarrier<PIPE_V>();
+#endif
         if (headHistoryEnd > 0) {
             AscendC::Select(input.ReinterpretCast<float>(), headMask, clamped.ReinterpretCast<float>(),
                 input.ReinterpretCast<float>(), AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, rowWidth_);
@@ -3026,7 +3039,7 @@ private:
     __aicore__ inline void PublishStateGeneration(uint32_t state, int64_t generation)
     {
         const uint64_t record = static_cast<uint64_t>(state) * generationStride_;
-#ifdef RESIDENT_DCP_SHARDING
+#ifdef RESIDENT_FIXED_PROMPT
         // The prewarm copy can update other lanes between launches. Refresh
         // before a scalar write so flushing lane 0 preserves the descriptor.
         if (ReadGlobalScalarFresh(stateGenerations_, record) == generation) {

@@ -1028,6 +1028,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
         "npu_dsa_resident_membership_union_",
         &vllm_ascend::meta::npu_dsa_resident_sharded_union_meta<>);
     ops.impl(
+        "npu_dsa_resident_fixed_union_",
+        &vllm_ascend::meta::npu_dsa_resident_sharded_union_meta<>);
+    ops.impl(
         "npu_dsa_resident_dcp_union_",
         &vllm_ascend::meta::npu_dsa_resident_sharded_union_meta<int64_t, int64_t>);
     ops.impl(
@@ -1035,6 +1038,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
         &vllm_ascend::meta::npu_dsa_resident_sorted_plan_meta<>);
     ops.impl(
         "npu_dsa_resident_membership_plan_",
+        &vllm_ascend::meta::npu_dsa_resident_sorted_plan_meta<>);
+    ops.impl(
+        "npu_dsa_resident_fixed_plan_",
         &vllm_ascend::meta::npu_dsa_resident_sorted_plan_meta<>);
     ops.impl(
         "npu_dsa_resident_dcp_plan_",

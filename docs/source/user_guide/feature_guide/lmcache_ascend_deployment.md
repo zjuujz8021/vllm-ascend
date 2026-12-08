@@ -141,7 +141,7 @@ compilation, and the same `VLLM_ASCEND_SFA_ASYNC_MTP_PREP` setting in both runs.
 Change only `VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN` between `0` and `1`, then
 restart every D worker. The shared-plan flag does not itself enable full graphs.
 
-### Fixed prompt KV on DCP decode workers
+### Fixed prompt KV on decode workers
 
 Set the same global token budget per request on all D workers before startup.
 The default is zero. With automatic context-length fitting, the allocator and
@@ -158,16 +158,24 @@ export VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS=16384
 For a prompt of length `P`, budget `W` and page size `B`, the fixed region
 holds up to `H = min(P, B, W)` tokens from the start of the prompt. The
 remaining budget covers positions `[max(H, P - (W - H)), P)`. At the first
-eligible compact decode, each DCP rank copies the recoverable Group-0 rows it
-owns to dedicated HBM pages. With 128-token pages and a long prompt, the example
+eligible compact decode, each rank copies its recoverable Group-0 rows to
+dedicated HBM pages. With DCP disabled (size 1), each TP rank keeps the
+whole window locally. With DCP enabled the ranks divide the window by page ownership. With 128-token pages and a long prompt, the example
 retains up to 128 head tokens and 16,256 tail tokens across the replica.
 The two ranges stay anchored to the original prompt as new tokens arrive.
 
-The DCP planner maps a selected position in either ready range directly to
+The resident planner maps a selected position in either ready range directly to
 an attention slot. Other historical positions use the existing scratch lookup
 and miss transfers. Dedicated pages count against the shared KV pool for the
 lifetime of the allocation. Page alignment and DCP ownership determine the
 per-rank reservation.
+
+With DCP size 1, live token positions keep their original page-table indices.
+A fully recoverable short prefix that fits the protected scratch-plus-fixed
+pages can use the existing full-resident cold load. For sparse loads the fixed
+copy uses only destination slots below the live boundary. Local fixed lookup uses the query-membership union and plan
+kernels, including when query membership is disabled for ordinary scratch. A positive fixed
+budget takes precedence over the legacy scratch-tail prewarm setting.
 
 The worker reports `DSA fixed resident prompt enabled` at startup. With
 `PD_SERVING_PERF=detail`, the per-request event `decoder_fixed_prompt_prewarm`
