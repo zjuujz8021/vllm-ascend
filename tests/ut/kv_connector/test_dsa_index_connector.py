@@ -709,6 +709,12 @@ def test_ascend_multi_forwards_staged_sfa_capabilities():
     assert multi.supports_staged_sfa_sparse_load
     assert multi.prewarm_prompt_tail("r", (8012,), (128,))
     prewarm.assert_called_once_with("r", (8012,), (128,))
+    assert multi.prewarm_fixed_prompt is None
+    fixed_prewarm = MagicMock(return_value=True)
+    multi._connectors[1].prewarm_fixed_prompt = fixed_prewarm
+    plan = object()
+    assert multi.prewarm_fixed_prompt("r", plan)
+    fixed_prewarm.assert_called_once_with("r", plan)
 
 
 def test_ascend_multi_rejects_split_staged_sfa_capabilities():

@@ -105,14 +105,17 @@ def test_effective_prompt_budget(dcp, new, old, expected):
 
 
 @pytest.mark.parametrize("copied", [False, True])
-def test_fixed_prompt_published_once_after_connector_copy(copied):
+def test_fixed_prompt_published_once_after_connector_copy(copied, monkeypatch):
+    monkeypatch.setattr(resident.FixedPromptPlan, "token_rows", lambda *_: pytest.fail("expanded per-token inputs"))
     state = resident.allocate_sorted_resident_state(2, 2, 2, device=torch.device("cpu"))
-    connector = Mock()
-    connector.prewarm_prompt_tail.return_value = copied
+    other = resident.allocate_sorted_resident_state(2, 2, 2, device=torch.device("cpu"))
+    other.generations[:, 0] = 42
+    connector = Mock(spec=["prewarm_fixed_prompt"])
+    connector.prewarm_fixed_prompt.return_value = copied
     ns = dict(vars(resident), get_kv_transfer_group=lambda: connector, log_cold_perf_event=Mock())
     runner = methods("vllm_ascend/worker/model_runner_v1.py", {"_prewarm_prompt_kv"}, ns)()
     runner.dsa_decoder_dcp, runner.dcp_size, runner.dcp_rank = True, 2, 1
-    runner._prompt_prewarm_states = (state,)
+    runner._prompt_prewarm_states = (state, other)
     runner._prompt_prewarm_attempted = {}
     runner._fixed_prompt_start_block, runner._fixed_prompt_blocks = 32, 1
     runner._prompt_prewarm_tokens = 136
@@ -129,20 +132,29 @@ def test_fixed_prompt_published_once_after_connector_copy(copied):
     scheduled = NS(dsa_dcp_compact_req_ids={"compact"})
     for _ in range(2):
         runner._prewarm_prompt_kv(scheduled, None, None)
-    connector.prewarm_prompt_tail.assert_called_once_with("compact", tuple(range(248, 255)), tuple(range(1024, 1031)))
+    connector.prewarm_fixed_prompt.assert_called_once()
+    req_id, plan = connector.prewarm_fixed_prompt.call_args.args
+    assert req_id == "compact"
+    np.testing.assert_array_equal(plan.copy_runs(128, 1 << 16), [[1, 120, 1024, 7]])
     assert state.counts.count_nonzero().item() == 0
     assert state.generations[:, 0].eq(-1).all()
     # First rank-local source position is 120, fixed slot starts at 4096.
     expected = [23, 248, 255, 4096 - 120, 0, 0] if copied else [-1] * 6
     assert state.generations[1, 1:7].tolist() == expected
+    assert other.generations[1, 1:7].tolist() == expected
+    assert other.generations[0, 1:7].eq(-1).all()
+    assert other.generations[:, 0].eq(42).all()
     # A resumed allocation has different HBM contents even if its request ID
     # is unchanged. Address the new fixed pages and only then republish.
     runner._resident_state_generations.np[0] += 1
     pages[0, 32] = 77
-    connector.prewarm_prompt_tail.return_value = True
+    connector.prewarm_fixed_prompt.return_value = True
     runner._prewarm_prompt_kv(scheduled, None, None)
-    connector.prewarm_prompt_tail.assert_called_with("compact", tuple(range(248, 255)), tuple(range(9856, 9863)))
+    req_id, plan = connector.prewarm_fixed_prompt.call_args.args
+    assert req_id == "compact"
+    np.testing.assert_array_equal(plan.copy_runs(128, 1 << 16), [[1, 120, 9856, 7]])
     assert state.generations[1, 1:7].tolist() == [24, 248, 255, 4096 - 120, 0, 0]
+    torch.testing.assert_close(other.generations[:, 1:], state.generations[:, 1:])
 
 
 @pytest.mark.parametrize("length,frontier,expected", [
@@ -153,7 +165,7 @@ def test_fixed_prompt_published_once_after_connector_copy(copied):
 ])
 def test_local_prewarm_preserves_unshifted_live_slots(monkeypatch, length, frontier, expected):
     state = resident.allocate_sorted_resident_state(1, 1, 1, device=torch.device("cpu"))
-    connector = Mock()
+    connector = Mock(spec=["prewarm_prompt_tail"])
     connector.prewarm_prompt_tail.return_value = True
     ns = dict(vars(resident), get_kv_transfer_group=lambda: connector, log_cold_perf_event=Mock())
     runner = methods("vllm_ascend/worker/model_runner_v1.py", {"_prewarm_prompt_kv"}, ns)()
@@ -178,8 +190,51 @@ def test_local_prewarm_preserves_unshifted_live_slots(monkeypatch, length, front
     logical = np.arange(256, 256 + len(expected))
     assert logical.max() < frontier
     targets = tuple((pages[0, logical // 128] * 128 + logical % 128).tolist())
-    connector.prewarm_prompt_tail.assert_called_once_with("r", expected, targets)
+    connector.prewarm_prompt_tail.assert_called_once()
+    req_id, positions, slots = connector.prewarm_prompt_tail.call_args.args
+    assert req_id == "r"
+    np.testing.assert_array_equal(positions, expected)
+    np.testing.assert_array_equal(slots, targets)
     assert state.generations[0, 1].item() == 7
+
+
+@pytest.mark.parametrize("world", [1, 2, 4, 8])
+@pytest.mark.parametrize("chunk", [7, 16, 75, 1024])
+def test_fixed_copy_runs_match_maximal_per_token_runs(world, chunk):
+    block = 16
+    # Adjacent, reversed and scattered physical pages in the same request.
+    pages = np.array([5, 6, 3, 2, 9, 10, 14, 12], dtype=np.int32)
+    for rank in range(world):
+        for length, frontier, window, limit in [
+            (500, 500, 0, None), (70, 31, 112, None), (201, 198, 109, None),
+            (250, 140, 112, None), (1009, 1005, 125, 83),
+        ]:
+            plan = resident.plan_fixed_prompt(length, frontier, window, block, world, rank, pages, 4096, max_rows=limit)
+            head_budget = min(window, block)
+            head = list(range(min(head_budget, frontier, length))) if rank == 0 else []
+            tail = [p for p in range(max(head_budget, length - (window - head_budget)), min(frontier, length))
+                    if p // block % world == rank]
+            if limit is not None:
+                head = head[:limit]
+                tail = tail[max(0, len(tail) - (limit - len(head))):]
+            expected = []
+            previous_pos = previous_slot = -1
+            for row, pos in enumerate(head + tail):
+                slot = int(pages[row // block]) * block + row % block
+                c, off = divmod(pos, chunk)
+                if expected and expected[-1][0] == c and previous_pos + 1 == pos and previous_slot + 1 == slot:
+                    expected[-1][3] += 1
+                else:
+                    expected.append([c, off, slot, 1])
+                previous_pos, previous_slot = pos, slot
+            assert plan.num_rows == len(head) + len(tail)
+            assert plan.copy_runs(chunk, 15 * block).tolist() == expected
+
+
+def test_fixed_runs_validate_final_destination_row():
+    plan = resident.plan_fixed_prompt(320, 319, 96, 32, 1, 0, np.array([2, 4, 0]), 1024)
+    with pytest.raises(ValueError, match="destination"):
+        plan.copy_runs(128, 159)
 
 
 @pytest.mark.parametrize("world", [1, 2, 4, 8])
@@ -194,6 +249,9 @@ def test_fixed_prompt_addresses_match_scatter_across_stripes(world):
             length, length - 1, window, block, world, rank,
             pages[scratch_pages:scratch_pages + fixed_pages], scratch_pages * block,
         )
+        for rows in (positions, destinations):
+            # The fused connector reads these CPU int64 buffers directly.
+            assert np.shares_memory(np.asarray(rows, dtype=np.int64), rows)
         assert len(positions) > scratch_pages * block
         resident.publish_fixed_prompt((state,), 0, 3, ranges)
         generation, first, end, bias, head_end, head_bias = state.generations[0, 1:7].tolist()

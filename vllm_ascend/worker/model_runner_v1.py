@@ -152,7 +152,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache im
     ResidentDcpLayout,
     SharedResidentPlan,
     SortedResidentState,
-    fixed_prompt_layout,
+    plan_fixed_prompt,
     prompt_tail_layout,
     publish_fixed_prompt,
     seed_prompt_tail,
@@ -997,7 +997,6 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             if frontier <= 0:
                 continue
             prompt_len = int(self.input_batch.num_prompt_tokens[row])
-            ranges = None
             if self._fixed_prompt_blocks:
                 first = self._fixed_prompt_start_block
                 first_slot = first * table.block_size
@@ -1007,29 +1006,35 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     max_rows = frontier - first_slot
                     if max_rows <= 0:
                         continue
-                positions, target_slots, ranges = fixed_prompt_layout(
+                plan = plan_fixed_prompt(
                     prompt_len, frontier, self._prompt_prewarm_tokens, table.block_size, self.dcp_size, self.dcp_rank,
                     table.block_table.np[row, first:first + self._fixed_prompt_blocks], first_slot, max_rows=max_rows,
+                )
+                self._prompt_prewarm_attempted[req_id] = binding
+                if not plan.num_rows:
+                    continue
+                connector = get_kv_transfer_group()
+                prewarm = getattr(connector, "prewarm_fixed_prompt", None)
+                if prewarm is not None:
+                    copied = prewarm(req_id, plan)
+                else:
+                    copied = connector.prewarm_prompt_tail(req_id, *plan.token_rows())
+                if not copied:
+                    continue
+                publish_fixed_prompt(self._prompt_prewarm_states, *binding, plan.ranges)
+                log_cold_perf_event(
+                    "decoder_fixed_prompt_prewarm", request_id=req_id, require_active=False,
+                    budget=self._prompt_prewarm_tokens, head_rows=plan.ranges.head_end,
+                    tail_rows=plan.num_rows - plan.ranges.head_end, dcp_rank=self.dcp_rank,
                 )
             else:
                 positions, target_slots = prompt_tail_layout(
                     prompt_len, frontier, self._prompt_prewarm_tokens, self._prompt_prewarm_capacity,
                     table.block_size, self.dcp_size, self.dcp_rank, table.block_table.np[row],
                 )
-            self._prompt_prewarm_attempted[req_id] = binding
-            if not positions:
-                continue
-            if not get_kv_transfer_group().prewarm_prompt_tail(req_id, positions, target_slots):
-                continue
-            if ranges is not None:
-                publish_fixed_prompt(self._prompt_prewarm_states, *binding, ranges)
-                log_cold_perf_event(
-                    "decoder_fixed_prompt_prewarm", request_id=req_id, require_active=False,
-                    budget=self._prompt_prewarm_tokens, head_rows=ranges.head_end,
-                    tail_rows=len(positions) - ranges.head_end,
-                    dcp_rank=self.dcp_rank,
-                )
-            else:
+                self._prompt_prewarm_attempted[req_id] = binding
+                if not positions or not get_kv_transfer_group().prewarm_prompt_tail(req_id, positions, target_slots):
+                    continue
                 seed_prompt_tail(self._prompt_prewarm_states, *binding, positions)
                 log_cold_perf_event(
                     "decoder_prompt_tail_prewarm", request_id=req_id, require_active=False,
