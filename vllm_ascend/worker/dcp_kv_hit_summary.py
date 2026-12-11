@@ -17,6 +17,7 @@ COUNT_FIELDS = ("topk_total", *FIELDS)
 def _mean_record(step, sums):
     return {
         "round": step,
+        "sample_count": sums["samples"],
         "topk_total": sums["topk_total"] / sums["samples"],
         "cache_miss_rate": sums["cache_miss_rate"] / sums["valid_rates"] if sums["valid_rates"] else None,
         **{field: sums[field] / sums["samples"] for field in FIELDS},

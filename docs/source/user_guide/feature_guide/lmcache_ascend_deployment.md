@@ -227,12 +227,13 @@ local DP replicas at the same node-local directory. Use a fresh directory per
 experiment to keep runs separate. A replica refreshes the file after its last
 active traced request finishes and on worker shutdown.
 
-Rows are sorted by decode round and have the request-row fields except
-`prompt_len`. Each metric is the arithmetic mean over requests with a row
-for that round. The final row has `"round":"all"` and averages the per-round
-means with equal weight per round. At both levels, `cache_miss_rate` averages
-the defined rates and is `null` if none are defined. Zero counts still
-participate in the count averages.
+Rows are sorted by decode round. For each round, `sample_count` is the number
+of requests that recorded that round on this node. Counts are averaged over
+those requests. The final `"round":"all"` row averages the per-round means
+with equal weight and reports the number of contributing rounds in
+`sample_count`. At both levels, zero-count samples contribute to
+`sample_count` and the count averages. The `cache_miss_rate` average uses
+only defined rates and is `null` if none are defined.
 
 Use a separate run for latency measurements: tracing snapshots slot IDs on
 the NPU, deduplicates them and reduces the counters across DCP ranks each

@@ -111,6 +111,7 @@ def test_dcp_sum_and_one_log_per_request(tmp_path):
     summary = [json.loads(s) for s in (output / "total.jsonl").read_text().splitlines()]
     assert summary[0] == {
         "round": 0,
+        "sample_count": 2,
         "topk_total": 11,
         "cache_miss_rate": 5 / 36,
         "scratch_hit": 1,
@@ -145,6 +146,7 @@ def test_node_summary_across_replicas_and_unequal_request_lengths(tmp_path):
             trace.writer.submit(lambda: None).result()
         rows = read_total()
         assert [row["round"] for row in rows] == [0, 1, 2, "all"]
+        assert [row["sample_count"] for row in rows] == [2, 1, 1, 3]
         assert [row["topk_total"] for row in rows] == [3, 10, 0, 13 / 3]
         assert [row["cache_miss_rate"] for row in rows] == [0.5, 0.0, None, 0.25]
         assert [row["scratch_miss"] for row in rows] == [1, 0, 0, 1 / 3]
@@ -157,4 +159,5 @@ def test_node_summary_across_replicas_and_unequal_request_lengths(tmp_path):
         b.close()
     rows = read_total()
     assert [row["round"] for row in rows] == [0, "all"]
+    assert [row["sample_count"] for row in rows] == [2, 1]
     assert all(row["topk_total"] == 5 and row["fixed_hit"] == 4 for row in rows)
